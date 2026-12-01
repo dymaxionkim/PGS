@@ -210,8 +210,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"README.md saved in {out_dir}")
         return 0
 
+    # Save mode embeds every geometry / per-gear chart image in README.md.
+    design.report_markdown = design._compose_report_markdown(full_charts=True)
     design.save_output(out_dir)
     design.save_pngs(out_dir)
+    design.save_sensitivity_outputs(out_dir)
     print(f"Result files saved in {out_dir}")
     return 0
 

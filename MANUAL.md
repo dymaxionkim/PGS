@@ -102,9 +102,9 @@ A 3K-Wolfrom system has exactly 7 independent geometric design variables ($m_1$,
 | Ring1 Teeth, Zr1 | $Z_{r1}$ | Stage-1 ring gear teeth [ea] — **direct input** (both Simple and Wolfrom) |
 | Planet2 Teeth, Zp2 | $Z_{p2}$ | Stage-2 planet gear teeth [ea] — **direct input (3K-Wolfrom only)** |
 | Ring2 Teeth, Zr2 | $Z_{r2}$ | Stage-2 ring gear teeth [ea] — **direct input (3K-Wolfrom only)** |
-| Input speed, ns1 | $n_{s1}$ | Input rotational speed of sun gear `Gs1` [rpm] — **used in the Speed blocks (§3.4-e·f) and churning loss (§3.8)** |
+| Input rated speed, ns1 | $n_{s1}$ | Rated input rotational speed of sun gear `Gs1` [rpm] — **used in the Speed blocks (§3.4-e·f) and churning loss (§3.8)** |
 
-> UI field order: **Type → Planet number Np → Module1 m1 → Module2 m2 → Sun1 Zs1 → Ring1 Zr1 → Planet2 Zp2 → Ring2 Zr2 → Input speed ns1**.
+> UI field order: **Type → Planet number Np → Module1 m1 → Module2 m2 → Sun1 Zs1 → Ring1 Zr1 → Planet2 Zp2 → Ring2 Zr2 → Input rated speed ns1**.
 
 ### 2.4 Step 3 — Tooth Profile and Loss Parameters
 
@@ -115,29 +115,33 @@ A 3K-Wolfrom system has exactly 7 independent geometric design variables ($m_1$,
 | Shift factor, Gs1.X | $x_{s1}$ | Stage-1 sun gear profile shift coefficient; determines carrier radius together with `Gp1.X` |
 | Shift factor, Gp1.X | $x_{p1}$ | Stage-1 planet gear profile shift coefficient |
 | Shift factor, Gp2.X | $x_{p2}$ | Stage-2 planet gear profile shift coefficient (automatically sets $x_{s2}=-x_{p2}$ for stage-2 external mesh) |
-| Backlash factor, B | $B$ | Backlash factor (tooth thinning amount, applied as $\times m$) |
+| Tolerance, e1 | $e_1$ | **DIN 3967 fit code, stage 1** — read-only select box with `g21` … `g28` (default `g26`). The backlash factor $B$ of stage 1 is *derived* from the middle of the tooth-thickness tolerance band of this class (§3.10); it is no longer typed in |
+| Tolerance, e2 | $e_2$ | **DIN 3967 fit code, stage 2** — read-only select box with `g21` … `g28` (default `g26`); stage-2 backlash factor derivation. Disabled for the Simple type (stage 2 does not exist) |
 | Addendum factor, A | $A$ | Addendum coefficient |
 | Dedendum factor, D | $D$ | Dedendum coefficient |
 | Pressure angle, α | $\alpha_0$ | Pressure angle [deg] (analytical interference checks apply only at standard 20°) |
 | Hob end radius, C | $C$ | Hob tip corner radius factor [mm] (root fillet geometry) |
 | Tooth end radius, E | $E$ | Tooth tip rounding radius factor [mm] |
 
-**"Loss Parameters" Card** — All 7 inputs are editable comboboxes supporting preset selection or any custom non-negative number (enter `0` to exclude a loss term; bearing losses are separated into four independent groups with geometry-derived leverage factors $k$):
+**"Loss Parameters" Card** — All 10 inputs are editable (the seven friction/loss coefficients are comboboxes supporting preset selection or any custom non-negative number; enter `0` to exclude a loss term; bearing losses are separated into four independent groups with geometry-derived leverage factors $k$). The tooth surface is modelled with **three** friction coefficients (dynamic sliding, static breakaway sliding and rolling) so the running and the standstill-breakaway regimes are evaluated separately:
 
 | Input Field | Symbol | Presets (Default) | Meaning |
 |-------------|--------|-------------------|---------|
-| Friction coeff, μ | $\mu$ | `0.08 (Grease)` (default), `0.05 (Oil)` | Tooth-mesh sliding friction coefficient |
+| Tooth dyn. friction, μd | $\mu_d$ | `0.08 (Grease)` (default), `0.05 (Oil)`, `0.03 (Synthetic Oil / EP)`, `0.10 (Low-speed Grease)`, `0.15 (Dry / Unlubricated)` | Tooth-mesh **dynamic (running)** sliding friction coefficient — the classic PGS $\mu$ |
+| Tooth static friction, μs | $\mu_s$ | `0.12 (Grease std, 1.5×μd)` (default), `0.08 (Synthetic Oil / EP)`, `0.10 (Oil)`, `0.15 (Grease low-temp / conservative)`, `0.20 (Boundary / unlubricated)`, `0.25 (Dry, high friction)` | Tooth-mesh **static (standstill breakaway)** sliding friction coefficient evaluated at $n_{s1} = 0$; boundary lubrication at standstill is normally $1.35$–$2.2\times$ the dynamic value, so $\mu_s \ge \mu_d$ is expected |
+| Tooth rolling friction, μr | $\mu_r$ | `0.0015 (Ground, Ra≈0.4 μm)` (default), `0.0008 (Honed, Ra≤0.2 μm)`, `0.003 (Skived / Shaved, Ra≈0.8 μm)`, `0.005 (Hobbed / Shaped, Ra≈1.6 μm)`, `0.01 (Rough / sintered, Ra≥3.2 μm)`, `0.0 (Not considered / legacy)` | Tooth-surface **rolling** friction coefficient (acts in both the running and the breakaway regime); `0.0` reproduces the legacy pure-sliding model exactly |
 | Input bearing, μb_in | $\mu_{b,\text{in}}$ | `0.002 (Ball)` (default), `0.005 (Roller)`, `0.05 (Bushing)`, `0.0 (Floating/None)` | Input shaft (`Gs1`) support bearing friction coefficient ($k_{\text{in}} = d_{b,\text{in}}/d_{s1}$) |
 | Planet bearing, μb_p | $\mu_{b,p}$ | `0.002 (Ball/Needle)` (default), `0.005 (Roller)`, `0.05 (Bushing)`, `0.0 (None)` | Planet pin bearing friction coefficient inside the carrier power-circulation loop ($d_{\text{pin}}/d_p$) |
 | Carrier bearing, μb_c | $\mu_{b,c}$ | `0.002 (Ball)` (default), `0.005 (Roller)`, `0.05 (Bushing)`, `0.0 (Floating/None)` | Free-rotating carrier support bearing friction coefficient for Wolfrom Type-3K ($k_c = d_c/(d_{s1}+d_{r1})$; disabled in Simple mode, 0 when Carrier Fixed, merged into Output Shaft Bearing when Carrier Output to prevent double-counting) |
 | Output bearing, μb_out | $\mu_{b,\text{out}}$ | `0.005 (Crossed Roller)` (default), `0.002 (Ball)`, `0.01 (Preloaded CRB)`, `0.05 (Bushing)`, `0.0 (None)` | Output shaft/housing bearing friction coefficient (Ring output: $k_{\text{out}} = (d_{r,\text{out}}+4m_{\text{out}})/d_{r,\text{out}}$; Carrier output: $k_{\text{out}} = 0.5(d_{s1}+d_c)/d_c$, applied once) |
 | Seal loss, ζs | $\zeta_s$ | `0.0 (None)` (default), `0.005 (Low-fric)`, `0.01 (Lip seal)`, `0.02 (Double-lip)` | Load-independent input/output shaft seal drag fraction |
-| Churning coeff, kc | $k_c$ | `0.005 (Grease)` (default), `0.015 (Oil splash)`, `0.002 (Oil mist)`, `0.0 (None)` | Reference lubricant churning loss fraction at `1000 rpm`, scaled with input speed $n_{s1}$ ($\propto (|n_{s1}|/1000)^2$) |
+| Churning coeff, kc | $k_c$ | `0.005 (Grease)` (default), `0.015 (Oil splash)`, `0.002 (Oil mist)`, `0.0 (None)` | Reference lubricant churning loss fraction at `1000 rpm`, scaled with input speed $n_{s1}$ ($\propto (|n_{s1}|/1000)^2$); forced to `0` in the standstill-breakaway regime |
+| Rated input torque, T_in | $T_{\text{in,rated}}$ | `5.0` (default), any value `> 0` [Nm] | Rated input-shaft torque; sets the load reference of the sensitivity charts, $T_{\text{out,ref}} = T_{\text{in,rated}}\,|i|$ |
 
 > **GUI Scrollbar, Markdown View, Copy & Search**: The left input sidebar (`Planetary System`, `Involute Gear Spec`, `Loss Parameters`, `Plot`) supports vertical scrollbar and mouse-wheel scrolling, opening at a compact default height (~70% of the full stacked height). The right **Result** panel renders the report as formatted Markdown and provides a **Copy** button (copies raw Markdown source to the clipboard) and a **Search** box (`Ctrl+F` shortcut, `Enter`/`Shift+Enter` or `▲`/`▼` navigation, `Esc`/`×` clear) to immediately highlight and jump to keywords.
 
 **Note — Ring gear profile shift factors ($x_{r1}, x_{r2}$) are not user inputs.**
-The program automatically computes both ring shift factors so that each internal mesh achieves zero-backlash flank contact at the carrier radius (§3.5). The input backlash $B$ then acts cleanly as flank clearance on top of this zero-backlash baseline.
+The program automatically computes both ring shift factors so that each internal mesh achieves zero-backlash flank contact at the carrier radius (§3.5). The backlash factor $B$ derived from the selected DIN 3967 tolerance class then acts cleanly as flank clearance on top of this zero-backlash baseline (§3.10).
 
 ### 2.5 Step 4 — Plot Option and Tooth Profile Selection
 
@@ -159,7 +163,7 @@ Color scheme: Stage-1 gears use **light/medium tones** (Involute = `dimgray`, Cy
 
 ### 2.6 Step 5 — Run · Animation · Tip Check · Load · Save Buttons
 
-Pressing **Run** executes the calculation quickly, saves only `README.md` and its linked summary drawings (`Involute_Total.png` / `Cycloid_Total.png` for 3K-Wolfrom; `Involute_Stage1.png` / `Cycloid_Stage1.png` for Simple) into the project's `result/` directory, renders the saved `result/README.md` (with inline images) in the Result panel, and opens the interactive preview non-blocking (re-enabling all buttons immediately while displaying live step progress and elapsed time on the bottom-left progress bar):
+Pressing **Run** executes the calculation quickly, saves `README.md`, its linked summary drawings (`Involute_Total.png` / `Cycloid_Total.png` for 3K-Wolfrom; `Involute_Stage1.png` / `Cycloid_Stage1.png` for Simple) and the **7 sensitivity charts** into the project's `result/` directory, renders the saved `result/README.md` (with inline images) in the Result panel, and opens the interactive preview non-blocking (re-enabling all buttons immediately while displaying live step progress and elapsed time on the bottom-left progress bar):
 
 1. `read_parameters()` — Transfers GUI input values to the model objects
 2. `PGS.calc()` — Computes teeth layout, pitch diameters, ratios, operating speeds, and efficiency/backdrivability (§3.2–3.4, §3.8)
@@ -168,8 +172,9 @@ Pressing **Run** executes the calculation quickly, saves only `README.md` and it
 5. `finalize_parameters()` — Computes automatic ring profile shifts (`GPG`) or operating-module pitch radii (`CPG`) (§3.5, §3.7)
 6. Per-gear `GPG.calc()` / `CPG.calc()` — Generates tooth contour point clouds for 6 gears (or 3 for Simple) (§3.7)
 7. `interference.check_profile_interference()` — Performs the 1-pitch rolling-sweep tip interference check across `Gs1-Gp1`, `Gp1-Gr1`, `Gp2-Gr2` (Wolfrom) and planet-to-planet tip clearance check for the active profile(s)
-8. `_save_and_show_run_result("result/")` — Writes `README.md` and the two linked summary PNGs (`Involute_*` / `Cycloid_*`) into `result/` and renders `result/README.md` in the Result panel
-9. `plot_pgs()` — Opens the interactive preview non-blocking for the selected Plot option; if any kinematic tip interference check fails (`Fail`), automatically opens the zoomed worst-phase inspection window with interfering points marked in red
+8. `sensitivity.compute_all_sweeps()` — Computes the 7 sensitivity data sets (no-load backdrive time, static breakaway torque, μd, μr, speed, input-torque and output-torque efficiency) (§3.8-7)
+9. `_save_and_show_run_result("result/")` — Writes `README.md`, the two linked summary PNGs (`Involute_*` / `Cycloid_*`) and the 7 sensitivity PNG/CSV pairs into `result/`, then renders `result/README.md` in the Result panel
+10. `plot_pgs()` — Opens the interactive preview non-blocking for the selected Plot option; if any kinematic tip interference check fails (`Fail`), automatically opens the zoomed worst-phase inspection window with interfering points marked in red
 
 **Animation** (immediately right of **Run**) opens an interactive 2D animation popup (`animation.py`) that animates every gearbox element (`Gs1`, `Gp1`, `Gr1`, `Carrier`, plus `Gp2`/`Gr2` for 3K-Wolfrom) at its exact calculated speed ratio, with lockup-mode switching, stage filtering, playback controls (`Space`, `R`, `←`/`→`), speed slider, overlays, zoom/pan toolbar, and a live ratio/speed/angle table.
 
@@ -183,8 +188,15 @@ Pressing **Run** executes the calculation quickly, saves only `README.md` and it
 
 **Save** opens a folder picker, creates a `Result/` subdirectory inside the chosen folder, re-runs the calculation, and writes every output file (the Save button is disabled while exporting and re-enabled on completion):
 
-- `Result/README.md` — Complete Markdown report (same source rendered in the Result panel)
+- `Result/README.md` — Complete Markdown report (same source rendered in the Result panel); in Save mode it additionally embeds every geometry, per-gear and sensitivity chart image
 - `Result/model.csv` — Gearbox input-model table summarizing gear, carrier, shaft, and frame dimensions
+- `Result/PGS_Sens_00…06_*.png` — **7 sensitivity charts** (see §3.8-7), each with a matching `PGS_Sens_*.csv` data file
+  - `PGS_Sens_00_NoLoad_BackdriveTorque_Time.png` — required output backdrive torque vs. time (Stribeck easing $\mu_s \rightarrow \mu_d$)
+  - `PGS_Sens_01_StaticFriction_BreakawayTorque.png` — $\mu_s$ vs. required forward/reverse breakaway torque
+  - `PGS_Sens_02_DynamicFriction_Efficiency.png` — $\mu_d$ vs. $\eta_F$ / $\eta_R$ (dynamic and static curves)
+  - `PGS_Sens_03_RollingFriction_Efficiency.png` — $\mu_r$ vs. efficiency, with surface-finish reference lines
+  - `PGS_Sens_04_Speed_Efficiency_Churning.png` — $n_{s1}$ vs. efficiency and churning loss
+  - `PGS_Sens_05_InputTorque_Efficiency.png` / `PGS_Sens_06_OutputTorque_Efficiency.png` — $T_{\text{in}}$ / $T_{\text{out}}$ vs. efficiency around the rated torque $T_{\text{in,rated}}$
 - `Result/Involute_*.png`, `Result/Cycloid_*.png`, `Result/All_*.png` — **Tooth profile drawings for all scopes**
   - Naming convention: `{Involute|Cycloid}_` prefix + scope (`Stage1`/`Stage2`/`Total` or gear name `Gs1`/`Gp1`/`Gr1`/`Gp2`/`Gr2`)
   - `All_*` overlays both profiles for the full assembly and each individual gear: 6 files for 3K-Wolfrom (`All_Total`, `All_Gs1`, `All_Gp1`, `All_Gr1`, `All_Gp2`, `All_Gr2`) and 4 files for Simple (`All_Stage1`, `All_Gs1`, `All_Gp1`, `All_Gr1`)
@@ -203,7 +215,10 @@ Review the following sections in the Result panel (and saved `README.md`). For l
   - Typical adjustments on failure: `Equal Distance` fail → adjust $Z_{s1}, Z_{r1}, N_p$ / `Planets Interference` fail → reduce $N_p$ or planet teeth $Z_{p1}=(|Z_{r1}|-Z_{s1})/2$ / `Trimming Interference` fail → increase ring–planet tooth difference so $|Z_{r1}|-Z_{p1} \ge 16$ / `Kinematic Tip Interference` fail → inspect the red interference markers in the `Tip Check` zoomed plot and adjust $A, D, C, B$ or tooth counts/profile shifts.
 - **Ratio** — Per-stage and total gear ratios (§3.4)
 - **Speed** — Operating speeds by lockup configuration (3 configs for Wolfrom §3.4-e, 2 configs for Simple §3.4-f)
-- **Efficiency & Backdrivability** — Combined 4-loss breakdown ($\mu$, separated bearings $\mu_{b,\text{in}}/\mu_{b,p}/\mu_{b,c}/\mu_{b,\text{out}}$ with leverage factors $k$ and effective diameters $d_b$, seal $\zeta_s$, speed-dependent churning $k_c$ at $n_{s1}$), forward ($\eta_F$) and reverse ($\eta_R$) total efficiencies, 3-tier backdrivability assessment (`Good` / `Marginal` / `Self-Locking`, plus critical self-locking friction coefficient $\mu_{\text{lock}}$ for Type-3K), and 2-tier conclusion (`Possible` / `Not Possible`) (§3.8)
+- **Efficiency & Backdrivability** — Combined loss breakdown (tooth sliding $\mu_d$ *and* static $\mu_s$ *and* rolling $\mu_r$, separated bearings $\mu_{b,\text{in}}/\mu_{b,p}/\mu_{b,c}/\mu_{b,\text{out}}$ with leverage factors $k$ and effective diameters $d_b$, seal $\zeta_s$, speed-dependent churning $k_c$ at $n_{s1}$), forward ($\eta_F$) and reverse ($\eta_R$) total efficiencies, **dynamic running vs. static breakaway** results, 3-tier backdrivability assessment (`Good` / `Marginal` / `Self-Locking`, plus critical self-locking friction coefficients $\mu_{\text{lock}}$ for both regimes on Type-3K), and 2-tier conclusion (`Possible` / `Not Possible`) (§3.8)
+- **Lockup 구성별 효율 및 역구동성 비교 (동적 운전 vs. 정지 이탈)** — One-row-per-lockup table comparing the dynamic (running, churning included) and the static-breakaway ($n_{s1}=0$, churning $=0$) forward/reverse efficiencies, the verdict codes and $\mu_{\text{lock}}$ of both regimes, followed by per-lockup detail bullets and the combined **breakaway risk** classification (`good` / `breakaway_lock` / `breakaway_marginal` / `speed_drag_lock` / `self_locking` / `singular`) (§3.8-7)
+- **손실 상세 분해 (치면 미끄럼·구름 · 4그룹 베어링 · 기생 손실)** — Three tables: per-mesh decomposition ($\varepsilon_\alpha$, $H_v$, $k_{\text{slide}}$, $k_{\text{roll}}$, dynamic/static sliding loss, rolling loss, mesh efficiency), the four bearing groups ($\mu_b$, effective diameter $d_b$, leverage $k$, loss fraction, applied condition), and the parasitic terms (seal, churning, sun pitch velocity) for both regimes (§3.8-7)
+- **민감도 분석 차트 7종 (Sensitivity Analysis Charts)** — Quantitative summary bullets of all 7 sweeps plus the embedded chart images (§3.8-7)
 - **Size** — Pitch circle diameters, tooth counts, and carrier radius (stage 1 only for Simple)
 - **Per-gear specs (`### Gs1`, `Gp1`, `Gr1`, `Gp2`, `Gr2`)** — Detailed tooth geometry values for CAD/drawing (the virtual stage-2 sun `Gs2` is omitted)
 
@@ -213,7 +228,7 @@ Review the following sections in the Result panel (and saved `README.md`). For l
 
 ```
 Choose target ratio → Select Type → Enter (Np, m1, m2, Zs1, Zr1, plus Zp2, Zr2 for Wolfrom, and ns1)
-→ Enter shift, backlash, tooth factors & loss parameters (μ, μb_in/p/c/out, ζs, kc) → Run (computes, saves to result/ & previews)
+→ Enter shift, tolerance class (e1/e2), tooth factors & loss parameters (μd/μs/μr, μb_in/p/c/out, ζs, kc, T_in) → Run (computes, saves to result/ & previews)
 → Auto-computed: teeth layout (Zp1, Zs2), ratios, speeds, efficiency/backdrivability, ring shifts, profiles, 1-pitch tip checks
 → Verify 6 analytical checks + kinematic tip checks (use Tip Check for zoomed inspection) → adjust & re-run if needed
 → Once all OK, press Save → creates Result/ in chosen folder (README.md, model.csv, all PNGs incl. TipCheck_, per-gear CSV/DXF/PNG)
@@ -229,8 +244,8 @@ You can execute the exact same calculation and export pipeline headlessly withou
 uv run PGS_CLI.py <README.md> [SaveAll|SaveOK|SaveMD]
 ```
 
-- `<README.md>` — Path to a Markdown file containing `## Input Parameters` (e.g. `Result/README.md`). Reads Type, teeth, shifts, backlash, and loss parameters and performs the same calculation as GUI **Run**.
-- `SaveAll` (default when omitted) — Saves `README.md`, `Involute_*/Cycloid_*/All_*.png`, `TipCheck_*.png`, and per-gear folders (`Gs1`/`Gp1`/`Gr1`[`/Gp2`/`Gr2`] with `Involute`/`Cycloid` subfolders) in the **same directory as the input file**, identical to GUI **Save**.
+- `<README.md>` — Path to a Markdown file containing `## Input Parameters` (e.g. `Result/README.md`). Reads Type, teeth, shifts, the DIN 3967 tolerance classes (e1/e2) and loss parameters and performs the same calculation as GUI **Run**.
+- `SaveAll` (default when omitted) — Saves `README.md`, `Involute_*/Cycloid_*/All_*.png`, `TipCheck_*.png`, the 7 `PGS_Sens_*.png` + `*.csv` sensitivity files, and per-gear folders (`Gs1`/`Gp1`/`Gr1`[`/Gp2`/`Gr2`] with `Involute`/`Cycloid` subfolders) in the **same directory as the input file**, identical to GUI **Save**.
 - `SaveOK` — Writes nothing if any check in the regenerated `## Check Geometrical Conditions` contains `Fail`.
 - `SaveMD` — Like `SaveOK`, writes nothing if any check is `Fail`; when every check is `OK`, writes **only `README.md`** (skipping PNGs and per-gear folders).
 - Note: Because the report is written as `README.md` in the input file's directory, an input file already named `README.md` is overwritten with the regenerated report.
@@ -247,9 +262,10 @@ uv run PGS_CLI.py <README.md> [SaveAll|SaveOK|SaveMD]
 | $Z_{s2}, Z_{p2}, Z_{r2}$ | Stage-2 sun, planet, ring teeth ($Z_{r2}<0$: internal) | $N_p$ | Number of planets |
 | $d_{s}, d_{p}, d_{r}$ | Standard pitch circle diameters ($=mZ$) | $d_c$ | Carrier (orbit) diameter |
 | $x$ | Profile shift coefficient | $\alpha_0$ | Pressure angle, $a_0=\alpha_0\,[\text{rad}]$ |
-| $A, D, B, C, E$ | Addendum, dedendum, backlash, hob-tip, tooth-tip factors | $\mu, \mu_{\text{lock}}$ | Mesh friction coeff., critical self-locking friction coeff. |
+| $A, D, C, E$ | Addendum, dedendum, hob-tip, tooth-tip factors | $\mu_d, \mu_s, \mu_r$ | Dynamic / static sliding, and rolling tooth friction coeffs. |
 | $\varepsilon_\alpha, H_v$ | Transverse contact ratio, tooth loss factor | $\eta_F, \eta_R$ | Forward and reverse expected efficiencies |
 | $\mu_b, \zeta_s, k_c$ | Bearing friction, seal loss, churning loss (@1000 rpm) coeffs. | $d_{\text{pin}}, v_{t,s1}$ | Planet pin diameter [mm], sun pitch-line speed [m/s] |
+| $\mu_{\text{lock}}$ | Critical self-locking friction coeff. (solved per regime) | $T_{\text{in,rated}}$ | Rated input-shaft torque [Nm] (sensitivity load reference) |
 
 ### 3.2 Teeth Layout Solver — `PGS.calc()`
 
@@ -478,7 +494,7 @@ x_r = \frac{(Z_r - Z_p)\,\big(\mathrm{inv}\,\alpha_0 - \mathrm{inv}\,\alpha'\big
 }
 ```
 
-Backlash $B$ is deliberately left uncompensated so that the $B$ input keeps adding flank clearance cleanly on top.
+Backlash is deliberately left uncompensated so that the derived backlash factor $B$ (from the DIN 3967 tolerance class, §3.10) keeps adding flank clearance cleanly on top.
 
 The **drawing operating pitch radius** of the ring gear is derived from the planet side:
 
@@ -840,9 +856,9 @@ In `design.py`, cycloidal gears are plotted in distinctive blues (stage 1 `#95c4
 
 Combining an ISO/TR 14179-2–based **four-loss integrated model (tooth mesh + bearings + seals + speed-dependent churning)** with **carrier-fixed relative power-flow efficiency analysis**, the calculator computes **total forward efficiency ($\eta_F$)**, **total reverse efficiency ($\eta_R$)**, and **backdrivability (3-tier engineering assessment + 2-tier conclusion)** for every lockup configuration of both Simple and 3K-Wolfrom gear sets.
 
-#### (1) Per-Mesh Sliding Loss ($\psi_1, \psi_2, \psi_3$) and Tooth Loss Factor ($H_v$)
+#### (1) Per-Mesh Sliding ($\mu_d$ / $\mu_s$) + Rolling ($\mu_r$) Loss and Tooth Loss Factor ($H_v$)
 
-In the carrier-fixed frame, the sliding friction loss fraction $\psi_i$ and pure mesh efficiency $\eta_{\text{mesh},i} = \max(0,\, 1 - \psi_i)$ for each meshing pair are:
+In the carrier-fixed frame, the sliding friction loss fraction $\psi_i$ for each meshing pair uses the **dynamic** coefficient $\mu_d$ when running and the **static** coefficient $\mu_s$ at standstill breakaway. The pure mesh efficiency additionally subtracts the **rolling** loss:
 
 ```math
 \begin{aligned}
@@ -861,6 +877,20 @@ H_v = 2 \int_{-\varepsilon_1}^{\varepsilon_2} \frac{|s|}{N(s)}\,ds
 - For standard pitch-straddling contact ($0 \le \varepsilon_1, \varepsilon_2 \le 1$, $1 \le \varepsilon_\alpha \le 2$), this reduces identically to Ohlendorf's formula $H_v = 1 - \varepsilon_\alpha + \varepsilon_1^2 + \varepsilon_2^2$.
 - Unlike the closed-form approximation, piecewise integration remains exact for highly shifted all-recess / all-approach meshes (such as Wolfrom stage-2 internal meshes) and high contact ratios ($\varepsilon_\alpha > 2$).
 - For degenerate geometry where contact ratio cannot be computed, the solver safely falls back to Merritt's approximation ($H_v = 1.0$) and appends `(*fallback Hv=1.0 used for degenerate mesh)`.
+
+**Rolling loss and the combined mesh efficiency.** The rolling friction loss is integrated over the very same active contact path with the same piecewise load sharing, which yields the dimensionless rolling leverage factor $k_{\text{roll}}$ (with the weighted mean contact coordinate $\bar{s} = \int w(s)\,s\,ds / \int w(s)\,ds$):
+
+```math
+k_{\text{roll}} = \tan\alpha_w + \pi\left(\frac{1}{Z_1} \mp \frac{1}{Z_2}\right)\bar{s},
+\qquad
+\eta_{\text{mesh},i} = \max\!\big(0,\; 1 - \mu_{\text{slide},i}\,k_{\text{slide},i} - \mu_r\,k_{\text{roll},i}\big)
+```
+
+- $k_{\text{slide},i} = \pi(1/Z_1 \mp 1/Z_2)\,H_{vi}$ is the Ohlendorf sliding factor computed above ($-$ for external, $+$ for internal meshes).
+- For symmetric meshes ($\varepsilon_1 = \varepsilon_2$) the mean coordinate vanishes ($\bar{s} = 0$) and $k_{\text{roll}}$ reduces to $\tan\alpha_w$ exactly.
+- **Two regimes from one geometry**: the dynamic case uses $\mu_{\text{slide}} = \mu_d$ at the rated speed $n_{s1}$; the static-breakaway case uses $\mu_{\text{slide}} = \mu_s$ at $n_{s1} = 0$ (where the churning loss is exactly zero). $\mu_r$ acts in both regimes. Setting $\mu_r = 0$ and $\mu_s = \mu_d$ reproduces the legacy pure-sliding model bit-for-bit.
+- The rolling loss is added to the planet-pin bearing fraction inside the carrier loop, so it shifts the self-locking threshold $\mu_{\text{lock}}$ in the same way as $\psi_{b,i}$: $\;\eta_i = \max(0,\; 1 - \mu_{\text{slide}}\,\psi'_i - \psi_{b,i} - \mu_r k_{\text{roll},i})$.
+
 
 #### (2) Bearing (4 Separated Groups · Geometry-Derived $k$), Seal, and Speed-Dependent Churning Losses
 
@@ -994,6 +1024,45 @@ Based on total reverse efficiency $\eta_R$, both **Backdrivability Assessment (3
 - To inspect pure tooth-mesh efficiency alone, set all four bearings (`μb_in`, `μb_p`, `μb_c`, `μb_out`), `ζs`, and `kc` to `0.0 (None)` in the `Loss Parameters` card.
 - For robot actuator designs with a floating sun and floating carrier, set `μb_in = 0.0` and `μb_c = 0.0 (Floating/None)`, then vary planet pin bearings (`μb_p = 0.05` bushing vs. `0.002` needle) or output crossed-roller bearings (`μb_out = 0.005–0.01`) to compare efficiency and $\mu_{\text{lock}}$ sensitivity directly.
 - At high input speeds (e.g. $n_{s1} \ge 3000$ rpm), churning grows quadratically, allowing direct comparison between `Oil splash` (`0.015`), `Oil mist` (`0.002`), and `Grease` (`0.005`).
+- **Separating stick-slip risk from running behaviour**: keep `μd` at its measured value, then raise `μs` from `0.08` to `0.25`. If the dynamic verdict stays `Good` while the static-breakaway verdict moves to `Marginal`/`Self-Locking`, the report classifies the design as `breakaway_lock` — it backdrives while moving but may not start from standstill.
+- **Surface finish trade-off**: switching `μr` from `0.0008 (Honed)` to `0.005 (Hobbed)` typically costs 1.5–2.0 %p of total efficiency at the same `μd`; chart 4 quantifies this for the current design.
+- To reproduce older reports exactly, load them (legacy reports carry no `mu_s`/`mu_r`/`T_in`; the loader falls back to the precision defaults) or set `μs = μd`, `μr = 0.0`.
+
+#### (7) Report Blocks and the 7 Sensitivity Charts — `PGS.lockup_comparison_*()`, `PGS.loss_breakdown_*()`, `sensitivity.py`
+
+The efficiency model feeds three report blocks, all written into `Result/README.md` (and rendered in the Result panel):
+
+1. **`Efficiency & Backdrivability`** (existing block, extended) — loss inputs, per-mesh dynamic *and* static efficiencies with rolling loss, bearing/parasitic summary, then per-lockup forward/reverse efficiency, 3-tier assessment, and the static-breakaway equivalents with the combined breakaway-risk description.
+2. **`Lockup 구성별 효율 및 역구동성 비교 (동적 운전 vs. 정지 이탈)`** — a compact table (one row per lockup: ratio, $\eta_F$/$\eta_R$ for both regimes, verdict codes, $\mu_{\text{lock}}$ of both regimes) plus per-lockup detail bullets and a **breakaway-risk classification**:
+
+| Risk code | Meaning | Design action |
+|-----------|---------|---------------|
+| `good` | Dynamic running and static breakaway both backdrivable | none |
+| `breakaway_marginal` | Static breakaway works with < 20 % margin | expect stick-slip sensitivity; lower $\mu_s$ (better finish/lubricant) |
+| `breakaway_lock` | Runs backdrivable, but locks at standstill breakaway | needs a preload/breakaway assist or lower $\mu_s$ |
+| `speed_drag_lock` | Churning drag locks the running case, standstill breakaway is possible | reduce $k_c$ (oil mist) or the rated speed |
+| `self_locking` | Both regimes lock ($\eta_R \le 0$) | change the ratio/lockup or reduce friction |
+| `singular` | $l_2 = 1$ (infinite kinematic ratio) | change the tooth counts |
+
+3. **`손실 상세 분해 (치면 미끄럼·구름 · 4그룹 베어링 · 기생 손실)`** — three tables: (a) per-mesh $\varepsilon_\alpha$, $H_v$, $k_{\text{slide}}$, $k_{\text{roll}}$, dynamic/static sliding loss, rolling loss and dynamic/static mesh efficiency; (b) the four bearing groups with $\mu_b$, effective diameter $d_b$, leverage $k$, loss fraction and applied condition; (c) the parasitic terms (seal, churning, sun pitch velocity) for the dynamic and standstill regimes.
+
+**Seven sensitivity charts** (`sensitivity.compute_all_sweeps()`, saved as `PGS_Sens_00…06_*.png` + matching `*.csv`, embedded in the report):
+
+| # | Chart | Sweep | Key read-out |
+|---|-------|-------|--------------|
+| 1 | `PGS_Sens_00_NoLoad_BackdriveTorque_Time` | time at near-no-load ($T_{\text{out,ref}} = 0.1$ Nm fixed min) | breakaway torque $T(0)$ at $\mu_s$, steady-state $T_{ss}$ at $\mu_d$, convergence time |
+| 2 | `PGS_Sens_01_StaticFriction_BreakawayTorque` | $\mu_s$ | required forward/reverse breakaway torque, asymptote at $\mu_{\text{lock,stat}}$ |
+| 3 | `PGS_Sens_02_DynamicFriction_Efficiency` | $\mu_d$ | $\eta_F$, $\eta_R$ (dynamic) and $\eta_R$ (static), $\mu_{\text{lock,dyn}}$ |
+| 4 | `PGS_Sens_03_RollingFriction_Efficiency` | $\mu_r$ | efficiency loss per surface finish (honed → hobbed) |
+| 5 | `PGS_Sens_04_Speed_Efficiency_Churning` | $n_{s1}$ | efficiency and churning loss vs. speed |
+| 6 | `PGS_Sens_05_InputTorque_Efficiency` | $T_{\text{in}}$ | efficiency vs. input torque around $T_{\text{in,rated}}$ (parasitic-dominated at low load) |
+| 7 | `PGS_Sens_06_OutputTorque_Efficiency` | $T_{\text{out}} = T_{\text{in}}\,|i|$ | efficiency vs. output torque around $T_{\text{out,ref}}$ |
+
+Chart 1 uses the Stribeck easing $\mu(t) = \mu_d + (\mu_s - \mu_d)\exp\!\big(-(n(t)/n_{\text{str}})^2\big)$ with $n(t) = |n_{s1}|(1 - e^{-t/\tau_n})$, $n_{\text{str}} = 0.25|n_{s1}|$ and $\tau_n = 30/|n_{s1}|$ s, and charts 6/7 use the load-dependent efficiency with the constant parasitic drag $\zeta_{\text{parasitic}}$ subtracted as a power term.
+
+**Auto-fit and image capture** (`sensitivity._fit_axes()` / `_autofit()` / `_save()`): every chart is auto-fitted to its plotted data before being captured — axis limits are computed from the finite curve data plus the marked design points (current $\mu_d$/$\mu_s$/$\mu_r$/$n_{s1}$/$T_{\text{ref}}$, $\mu_{\text{lock}}$, $T(0)$, $T_{ss}$) with a fixed fractional padding, the secondary (churning) axis is fitted independently, the legend is auto-placed inside the axes, and the layout is compacted with `tight_layout()`. The PNG is then captured at 150 dpi with `bbox_inches="tight"` (+0.10 in pad), so nothing (title, subtitle, tick labels, legend, annotations) is clipped and no unused margin remains. The two deliberately capped axes keep a finite ceiling: chart 2 is limited to the displayed breakaway band (the reverse curve diverges at $\mu_{\text{lock,stat}}$) and efficiency axes are limited to 100%.
+
+
 
 ### 3.9 Kinematic 1-Pitch Tip Interference Verification & Planet Phase Alignment — `interference.py` / `design.py`
 
@@ -1024,6 +1093,36 @@ For **both Involute (`GPG`) and Cycloid (`CPG`) profiles**, the actual generated
 - Pressing **`Tip Check`** opens the zoomed inspection window immediately for all active profiles (`Involute` / `Cycloid` / `All`) even when all meshes pass (`OK`), and both **Run** and **Save** always export `TipCheck_Involute.png` and `TipCheck_Cycloid.png`.
 
 ---
+
+### 3.10 DIN 3967 Tooth Thickness Tolerance → Backlash Factor — `din3967.py` / `design.derive_stage_backlash()`
+
+The **Involute Gear Spec** card no longer asks for the backlash factor $B$. Instead the two **Tolerance, e1 / e2** select boxes take a DIN 3967 fit code (`g21` … `g28`), and the normal backlash factor of each stage is derived from the **middle of the tooth-thickness tolerance band** of that class:
+
+```math
+\begin{aligned}
+&A_{sn,\text{mid}} = A_{sne} - \frac{T_{sn}}{2}
+&&\Rightarrow\qquad
+s_{\text{red,mid}} = \left|A_{sne}\right| + \frac{T_{sn}}{2}\ \ [\mu m]\\[4pt]
+&B_{\text{stage}} = \frac{s_{\text{red,mid},1} + s_{\text{red,mid},2}}{2\cdot 1000\cdot m}\ \ [-]
+\end{aligned}
+```
+
+- **Table lookup** — DIN 3967 selects the cells by the reference diameter $d = z\,m$: Table 1 gives the upper tooth thickness deviation $A_{sne}$ of the allowance series (`g` here), Table 2 the tooth thickness tolerance $T_{sn}$ of the grade (`21` … `28`). The band of one gear is $[A_{sne} - T_{sn},\, A_{sne}]$, so the mid-band reduction is $\left|A_{sne}\right| + T_{sn}/2$.
+- **Pair combination** — PGS thins every gear of a stage by $B\,m$, i.e. by $s_\text{red}$ on each of the two flanks-carrying members, which produces the theoretical mid backlash $j = 2\,B\,m$. The derived factor is therefore the **mean of the two gears' mid reductions** divided by the module.
+- **Stage mapping** — stage 1 uses `e1` on the sun/planet reference diameters ($d_{s1}$, $d_{p1}$); stage 2 uses `e2` on the planet/ring diameters ($d_{p2}$, $d_{r2}$). The Simple type has no stage 2, so `e2` is disabled there.
+- **Applied internally** — the factor is written into every gear of the stage (`GPG.backlash_factor` / `CPG.backlash_factor`) before the profiles are generated, so the **plot, DXF/CSV export, `model.csv` and the report all use the derived backlash**. The report shows the class, the derived factor per stage and the $\mu$m mid-band values, e.g.
+
+```
+* Tolerance Class, e1 = g26
+* Backlash Factor, B1 (stage 1) = 0.0325 [derived from g26: d = 9.60/31.20 mm, s_red,mid = 20.0/32.0 um]
+```
+
+- **Calibration** — with `g26`, $m = 0.8\,$mm and $d \approx 10$–$50\,$mm, the formula returns $B = 0.040$, i.e. the historical PGS default. (The 12-tooth sun of the sample design is $d_{s1} = 9.6\,$mm, just inside the tighter $d \le 10$ row, so the derived value is slightly lower.)
+- **`model.csv`** — the `Gear Tooth Thickness Tolerance` column now carries the selected code of each stage instead of the hard-coded `g26`.
+- **Fallback** — when the reference diameter is outside the DIN 3967 range (or the code is unrecognised), the historical factor $B = 0.04$ is used and the report marks it `(fallback: table range exceeded)`.
+- **Backward compatibility** — reports written before this change carry `Backlash Factor, B` and no `e1`/`e2`; they load with the default `g26`/`g26` classes and the factor is re-derived (a fixed legacy $B$ is no longer accepted, exactly matching the new derivation).
+
+
 
 ## 4. Flowcharts
 

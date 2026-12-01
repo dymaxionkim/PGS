@@ -35,7 +35,9 @@ except ImportError:  # pragma: no cover - pillow is optional for inline images
 
 import FGPG2_CLI
 import animation
+import din3967
 import interference
+import sensitivity
 from CPG import CPG
 from GPG import GPG
 from PGS import PGS, ring_shift_factor
@@ -85,19 +87,23 @@ DEFAULT_INPUTS = {
     "Gs1X": 0.4,
     "Gp1X": 0.4,
     "Gp2X": 0.4,
-    "B": 0.04,
+    "e1": din3967.DEFAULT_TOLERANCE_CODE,
+    "e2": din3967.DEFAULT_TOLERANCE_CODE,
     "A": 1.0,
     "D": 1.25,
     "alpha": 20,
     "C": 0.2,
     "E": 0.01,
     "mu": 0.08,
+    "mu_s": 0.12,
+    "mu_r": 0.0015,
     "mu_b_in": 0.002,
     "mu_b_p": 0.002,
     "mu_b_c": 0.002,
     "mu_b_out": 0.005,
     "seal": 0.0,
     "churn": 0.005,
+    "T_in": 5.0,
     "PlotOption": 3,
     "TeethType": "Involute Teeth",
     "Zr2": 54.0,
@@ -113,14 +119,15 @@ PLANETARY_INPUTS = [
     ("Zr1", "Ring1 Teeth, Zr1", "[ea] > 0", False),
     ("Zp2", "Planet2 Teeth, Zp2", "[ea] > 0", False),
     ("Zr2", "Ring2 Teeth, Zr2", "[ea] > 0", False),
-    ("Ns1", "Input speed, ns1", "[rpm]", False),
+    ("Ns1", "Input rated speed, ns1", "[rpm]", False),
 ]
 
 GEAR_INPUTS = [
     ("Gs1X", "Shift factor, Gs1.X", "", False),
     ("Gp1X", "Shift factor, Gp1.X", "", False),
     ("Gp2X", "Shift factor, Gp2.X", "", False),
-    ("B", "Backlash factor, B", "", False),
+    ("e1", "Tolerance, e1", "stage 1", False),
+    ("e2", "Tolerance, e2", "stage 2", False),
     ("A", "Addendum factor, A", "", False),
     ("D", "Dedendum factor, D", "", False),
     ("alpha", "Pressure angle, α", "[deg]", False),
@@ -128,14 +135,23 @@ GEAR_INPUTS = [
     ("E", "Tooth end radius, E", "[mm]", False),
 ]
 
+#: Entry keys carrying a DIN 3967 tooth-thickness tolerance fit code.
+TOLERANCE_ENTRY_KEYS = ("e1", "e2")
+
+#: Backlash factor used when the DIN 3967 lookup is not possible.
+FALLBACK_BACKLASH_FACTOR = 0.04
+
 LOSS_INPUTS = [
-    ("mu", "Friction coeff, μ", "or custom", False),
+    ("mu", "Tooth dyn. friction, μd", "or custom", False),
+    ("mu_s", "Tooth static friction, μs", "breakaway", False),
+    ("mu_r", "Tooth rolling friction, μr", "Ra-based", False),
     ("mu_b_in", "Input bearing, μb_in", "or custom", False),
     ("mu_b_p", "Planet bearing, μb_p", "or custom", False),
     ("mu_b_c", "Carrier bearing, μb_c", "or custom", False),
     ("mu_b_out", "Output bearing, μb_out", "or custom", False),
     ("seal", "Seal loss, ζs", "or custom", False),
     ("churn", "Churning coeff, kc", "@1000rpm", False),
+    ("T_in", "Rated input torque, T_in", "[Nm] > 0", False),
 ]
 
 BEARING_ENTRY_KEYS = ("mu_b_in", "mu_b_p", "mu_b_c", "mu_b_out")
@@ -146,6 +162,25 @@ LOSS_PRESETS: dict[str, list[tuple[str, float]]] = {
     "mu": [
         ("0.08 (Grease)", 0.08),
         ("0.05 (Oil)", 0.05),
+        ("0.03 (Synthetic Oil / EP)", 0.03),
+        ("0.10 (Low-speed Grease)", 0.10),
+        ("0.15 (Dry / Unlubricated)", 0.15),
+    ],
+    "mu_s": [
+        ("0.12 (Grease std, 1.5x mu_d)", 0.12),
+        ("0.08 (Synthetic Oil / EP)", 0.08),
+        ("0.10 (Oil)", 0.10),
+        ("0.15 (Grease low-temp / conservative)", 0.15),
+        ("0.20 (Boundary / unlubricated)", 0.20),
+        ("0.25 (Dry, high friction)", 0.25),
+    ],
+    "mu_r": [
+        ("0.0015 (Ground, Ra~0.4um)", 0.0015),
+        ("0.0008 (Honed, Ra<=0.2um)", 0.0008),
+        ("0.003 (Skived / Shaved, Ra~0.8um)", 0.003),
+        ("0.005 (Hobbed / Shaped, Ra~1.6um)", 0.005),
+        ("0.01 (Rough / sintered, Ra>=3.2um)", 0.01),
+        ("0.0 (Not considered / legacy)", 0.0),
     ],
     "mu_b_in": [
         ("0.002 (Ball)", 0.002),
@@ -243,6 +278,10 @@ P1: PGS
 gears: dict[str, GPG | CPG]
 gears_second: dict[str, GPG | CPG] | None = None
 interference_reports: list[interference.ProfileInterferenceReport] = []
+#: Seven sensitivity sweeps of the current design (filled by ``run_calc``).
+sweeps: dict[str, object] = {}
+#: Derived backlash factors per stage (filled by ``finalize_parameters``).
+_backlash_info: dict[str, dict[str, object]] = {}
 run_button: ttk.Button | None = None
 animation_button: ttk.Button | None = None
 save_button: ttk.Button | None = None
@@ -262,10 +301,16 @@ result_search_index: int = -1
 
 # ---------------------------------------------------------------- parameters
 def copy_gear_factors(target_gears, module, b, a, d, angle, c, e):
-    """Apply the shared factor inputs to every gear in ``target_gears``."""
+    """Apply the shared factor inputs to every gear in ``target_gears``.
+
+    ``b`` is ``None`` when the backlash factor is derived from the DIN 3967
+    tolerance class instead (see :func:`derive_stage_backlash`); in that case
+    the per-gear factor set by :func:`finalize_parameters` is kept.
+    """
     for gear in target_gears:
         gear.module = module
-        gear.backlash_factor = b
+        if b is not None:
+            gear.backlash_factor = b
         gear.addendum_factor = a
         gear.dedendum_factor = d
         gear.pressure_angle = angle
@@ -273,24 +318,109 @@ def copy_gear_factors(target_gears, module, b, a, d, angle, c, e):
         gear.tooth_tip_radius_factor = e
 
 
+def _tolerance_code(key: str) -> str:
+    """Read one ``e1``/``e2`` select box as a validated DIN 3967 fit code."""
+    raw = str(entries[key].get()).strip().lower()
+    if raw in din3967.TOLERANCE_OPTIONS:
+        return raw
+    return din3967.DEFAULT_TOLERANCE_CODE
+
+
+def derive_stage_backlash() -> dict[str, dict[str, object]]:
+    """Derive the per-stage backlash factor from the ``e1``/``e2`` classes.
+
+    The DIN 3967 tooth thickness tolerance band of each gear in the mesh is
+    looked up by its reference diameter ``d = z·m`` and the **middle of that
+    band** is used:
+
+    * per gear: ``s_red,mid = |A_sne| + T_sn/2`` [µm]
+    * per stage: ``B = (s_red,mid,1 + s_red,mid,2) / 2 / 1000 / m``
+
+    Stage 1 evaluates the sun/planet pair with the ``e1`` class, stage 2 the
+    planet/ring pair with ``e2``.  PGS thins every gear of that stage by
+    ``B · m``, so the two meshes of the stage end up with twice that value of
+    flank clearance, matching the theoretical mid backlash ``j = 2·B·m``.
+
+    Returns ``{"stage1": {...}, "stage2": {...}}`` with the fit code, the
+    reference diameters, the mid-band reductions [µm] and the factor.
+    """
+    info: dict[str, dict[str, object]] = {}
+
+    def _entry(
+        stage: str,
+        code: str,
+        d_first: float,
+        d_second: float,
+        module: float,
+        labels: tuple[str, str],
+    ) -> dict[str, object]:
+        red_first = din3967.mid_reduction_um(d_first, code)
+        red_second = din3967.mid_reduction_um(d_second, code)
+        factor = din3967.pair_backlash_factor(d_first, d_second, module, code)
+        fallback = factor is None
+        return {
+            "stage": stage,
+            "code": code,
+            "module": float(module),
+            "d_first": float(d_first),
+            "d_second": float(d_second),
+            "labels": labels,
+            "red_first": red_first,
+            "red_second": red_second,
+            "factor": FALLBACK_BACKLASH_FACTOR if fallback else float(factor),
+            "fallback": fallback,
+        }
+
+    info["stage1"] = _entry(
+        "stage1",
+        _tolerance_code("e1"),
+        abs(P1.ds1),
+        abs(P1.dp1),
+        P1.module1,
+        ("Sun1 (Gs1)", "Planet1 (Gp1)"),
+    )
+    if P1.is_wolfrom:
+        info["stage2"] = _entry(
+            "stage2",
+            _tolerance_code("e2"),
+            abs(P1.dp2),
+            abs(P1.dr2),
+            P1.module2,
+            ("Planet2 (Gp2)", "Ring2 (Gr2)"),
+        )
+    return info
+
+
+def apply_stage_backlash(g: dict[str, GPG | CPG]) -> None:
+    """Apply the derived stage backlash factors to the gears of ``g``."""
+    stage1 = _backlash_info.get("stage1")
+    if stage1 is not None:
+        for name in ("Gs1", "Gp1", "Gr1"):
+            g[name].backlash_factor = float(stage1["factor"])
+    stage2 = _backlash_info.get("stage2")
+    if stage2 is not None:
+        for name in ("Gp2", "Gr2"):
+            g[name].backlash_factor = float(stage2["factor"])
+
+
 def _apply_params(g: dict[str, GPG | CPG]) -> None:
     """Apply the current input values (modules, factors, shifts) to ``g``."""
     module1 = float(entries["m1"].get())
     module2 = float(entries["m2"].get())
-    b = float(entries["B"].get())
     a = float(entries["A"].get())
     d = float(entries["D"].get())
     angle = float(entries["alpha"].get())
     c = float(entries["C"].get())
     e = float(entries["E"].get())
     copy_gear_factors((g["Gs1"], g["Gp1"], g["Gr1"]),
-                      module1, b, a, d, angle, c, e)
+                      module1, None, a, d, angle, c, e)
     g["Gs1"].shift_factor = float(entries["Gs1X"].get())
     g["Gp1"].shift_factor = float(entries["Gp1X"].get())
     if P1.is_wolfrom:
         copy_gear_factors((g["Gs2"], g["Gp2"], g["Gr2"]),
-                          module2, b, a, d, angle, c, e)
+                          module2, None, a, d, angle, c, e)
         g["Gp2"].shift_factor = float(entries["Gp2X"].get())
+    apply_stage_backlash(g)
 
 
 def _parse_loss_param(raw: str, name: str = "loss parameter") -> float:
@@ -348,6 +478,17 @@ def read_parameters() -> None:
     P1.shift_p2 = float(entries["Gp2X"].get()) if is_wolfrom else 0.0
     P1.addendum_factor = float(entries["A"].get())
     P1.friction_coeff = _parse_loss_param(entries["mu"].get(), "friction coeff")
+    P1.static_friction_coeff = _parse_loss_param(
+        entries["mu_s"].get(), "static friction coeff"
+    )
+    P1.rolling_friction_coeff = _parse_loss_param(
+        entries["mu_r"].get(), "rolling friction coeff"
+    )
+    P1.rated_input_torque = _parse_loss_param(
+        entries["T_in"].get(), "rated input torque"
+    )
+    if P1.rated_input_torque <= 0.0:
+        raise ValueError("rated input torque must be > 0 [Nm]")
     P1.bearing_coeff_input = _parse_loss_param(
         entries["mu_b_in"].get(), "input bearing coeff"
     )
@@ -376,7 +517,13 @@ def _ring_shift_factor(zp, xp, zr, module, dc, alpha_deg):
 
 
 def finalize_parameters(g: dict[str, GPG | CPG]) -> None:
-    """Transfer the PGS-derived tooth counts/modules to a gear set ``g``."""
+    """Transfer the PGS-derived tooth counts/modules to a gear set ``g``.
+
+    The normal backlash factor of every gear is re-derived here (the DIN 3967
+    lookup needs the tooth counts) so the drawings always use the tolerance
+    class selected in the ``e1`` / ``e2`` boxes.
+    """
+    global _backlash_info
     g["Gs1"].module = P1.module1
     g["Gs1"].teeth = P1.zs1
     g["Gp1"].module = P1.module1
@@ -393,6 +540,9 @@ def finalize_parameters(g: dict[str, GPG | CPG]) -> None:
         g["Gp2"].y0 = P1.dc / 2.0
         g["Gr2"].module = P1.module2
         g["Gr2"].teeth = P1.zr2
+
+    _backlash_info = derive_stage_backlash()
+    apply_stage_backlash(g)
 
     g["Gr1"].shift_factor = _ring_shift_factor(
         P1.zp1, g["Gp1"].shift_factor, -P1.zr1,
@@ -530,9 +680,9 @@ class _ProgressTracker:
 
 def _estimate_run_steps() -> int:
     """Return total discrete progress steps for lightweight Run."""
-    # calc(1) + tip_check(1) + README.md(1) + Involute PNG(1)
-    # + Cycloid PNG(1) + render(1) + plot(1)
-    return 7
+    # tip_check(1) + report_csv(1) + README.md(1) + Involute PNG(1)
+    # + Cycloid PNG(1) + 7 sensitivity charts(7) + render(1)
+    return 13
 
 
 def _estimate_export_steps(*, include_plot: bool = False) -> int:
@@ -542,8 +692,8 @@ def _estimate_export_steps(*, include_plot: bool = False) -> int:
     n_all = 1 + n_gears
     # calc(1) + tip_check(1) + report_csv(1) + fgpg2(2*n_gears)
     # + involute_png(n_scopes) + cycloid_png(n_scopes) + all_png(n_all)
-    # + tipcheck_png(2) + render(1) [+ plot(1)]
-    return 3 + (n_gears * 2) + (n_scopes * 2) + n_all + 2 + 1 + (1 if include_plot else 0)
+    # + tipcheck_png(2) + sensitivity_charts(~8) + render(1) [+ plot(1)]
+    return 11 + (n_gears * 2) + (n_scopes * 2) + n_all + 2 + (1 if include_plot else 0)
 
 
 def _set_action_buttons_state(state: str) -> None:
@@ -571,7 +721,7 @@ def _set_action_buttons_state(state: str) -> None:
 
 def run_calc(*, progress: _ProgressTracker | None = None) -> None:
     """Run PGS sizing, every gear's profile generation and kinematic tip checks."""
-    global interference_reports
+    global interference_reports, sweeps
     P1.calc()
     P1.output()
     P1.checks_run()
@@ -599,6 +749,9 @@ def run_calc(*, progress: _ProgressTracker | None = None) -> None:
     interference.print_interference_summary(interference_reports)
     if progress is not None:
         progress.update("Writing report & model files...", advance=1)
+
+    # Seven sensitivity sweeps (mu_d / mu_s / mu_r / speed / torque / time).
+    sweeps = sensitivity.compute_all_sweeps(P1)
 
 
 # --------------------------------------------------------------- helpers
@@ -953,25 +1106,51 @@ def _append_inputs(lines: list[str]) -> None:
         lines.append("* Planet2 Teeth, Zp2 = " + str(P1.zp2) + "\n")
     lines.append("* Ring1 Teeth, Zr1 = " + str(P1.zr1) + "\n")
     lines.append("* Sun1 Teeth, Zs1 = " + str(int(P1.zs1)) + "\n")
-    lines.append("* Input Speed, ns1 = " + str(float(P1.ns1)) + "\n")
+    lines.append("* Input Rated Speed, ns1 = " + str(float(P1.ns1)) + "\n")
     lines.append("* Shift Factor, Gs1.X = " + str(float(gears["Gs1"].shift_factor)) + "\n")
     lines.append("* Shift Factor, Gp1.X = " + str(float(gears["Gp1"].shift_factor)) + "\n")
     if P1.is_wolfrom:
         lines.append("* Shift Factor, Gp2.X = " + str(float(gears["Gp2"].shift_factor)) + "\n")
-    lines.append("* Backlash Factor, B = " + str(float(gears["Gs1"].backlash_factor)) + "\n")
+    lines.append("* Tolerance Class, e1 = " + _tolerance_code("e1") + "\n")
+    if P1.is_wolfrom:
+        lines.append("* Tolerance Class, e2 = " + _tolerance_code("e2") + "\n")
+    for stage, label in (("stage1", "B1 (stage 1)"), ("stage2", "B2 (stage 2)")):
+        info = _backlash_info.get(stage)
+        if info is None:
+            continue
+        red_first = info.get("red_first")
+        red_second = info.get("red_second")
+        red_text = (
+            f"{float(red_first):.1f}/{float(red_second):.1f} um"
+            if red_first is not None and red_second is not None
+            else "n/a"
+        )
+        note = " (fallback: table range exceeded)" if info.get("fallback") else ""
+        lines.append(
+            f"* Backlash Factor, {label} = {float(info['factor']):.6g}"
+            f" [derived from {info['code']}: d = "
+            f"{float(info['d_first']):.2f}/{float(info['d_second']):.2f} mm, "
+            f"s_red,mid = {red_text}]{note}\n"
+        )
     lines.append("* Addendum Factor, A = " + str(float(gears["Gs1"].addendum_factor)) + "\n")
     lines.append("* Dedendum Factor, D = " + str(float(gears["Gs1"].dedendum_factor)) + "\n")
     lines.append("* Pressure Angle, alpha = " + str(float(gears["Gs1"].pressure_angle)) + "\n")
     lines.append("* Radius of Hib End, C = " + str(float(gears["Gs1"].hob_tip_radius_factor)) + "\n")
     lines.append("* Radius of Tooth End, E = " + str(float(gears["Gs1"].tooth_tip_radius_factor)) + "\n")
     lines.append("* Friction Coeff, mu = " + str(float(P1.friction_coeff)) + "\n")
+    lines.append("* Static Friction Coeff, mu_s = "
+                 + str(float(P1.static_friction_coeff)) + "\n")
+    lines.append("* Rolling Friction Coeff, mu_r = "
+                 + str(float(P1.rolling_friction_coeff)) + "\n")
     lines.append("* Input Bearing Coeff, mu_b_in = " + str(float(P1.bearing_coeff_input)) + "\n")
     lines.append("* Planet Bearing Coeff, mu_b_p = " + str(float(P1.bearing_coeff_planet)) + "\n")
     if P1.is_wolfrom:
         lines.append("* Carrier Bearing Coeff, mu_b_c = " + str(float(P1.bearing_coeff_carrier)) + "\n")
     lines.append("* Output Bearing Coeff, mu_b_out = " + str(float(P1.bearing_coeff_output)) + "\n")
     lines.append("* Seal Loss, zeta_s = " + str(float(P1.seal_loss)) + "\n")
-    lines.append("* Churning Coeff, kc = " + str(float(P1.churning_coeff)) + "\n\n")
+    lines.append("* Churning Coeff, kc = " + str(float(P1.churning_coeff)) + "\n")
+    lines.append("* Rated Input Torque, T_in = "
+                 + str(float(P1.rated_input_torque)) + "\n\n")
 
 
 def _speed_lines(title: str, rows: list[tuple[str, float]]) -> str:
@@ -1090,8 +1269,62 @@ def _append_gear_specs(lines: list[str]) -> None:
         lines.append(f"* Outer Circle Dia = {2 * gear.module * (gear.teeth / 2 + gear.shift_factor + gear.addendum_factor)} [mm]\n\n")
 
 
-def _compose_report_markdown() -> str:
-    """Compose the full Markdown report string for the current calculation."""
+def _append_geometry_charts(lines: list[str], *, full: bool) -> None:
+    """Embed the generated geometry / profile chart images into the report.
+
+    Run mode (``full=False``) only embeds what :func:`save_summary_pngs`
+    writes, while Save mode (``full=True``) also embeds the stage overlays, the
+    tip-interference inspection plots and every per-gear FGPG2 result plot.
+    """
+    if not full:
+        return
+    scope = "Total" if P1.is_wolfrom else "Stage1"
+    lines.append("## 도면 및 형상 차트 (Geometry & Profile Charts)\n\n")
+    lines.append(f"### Overlay - {scope}\n")
+    lines.append(f"![](./All_{scope}.png)\n\n")
+    if P1.is_wolfrom:
+        for stage in ("Stage1", "Stage2"):
+            lines.append(f"### {stage}\n")
+            lines.append(f"![](./Involute_{stage}.png)\n")
+            lines.append(f"![](./Cycloid_{stage}.png)\n\n")
+    for tip in ("Involute", "Cycloid"):
+        lines.append(f"### Kinematic Tip Interference - {tip}\n")
+        lines.append(f"![](./TipCheck_{tip}.png)\n\n")
+    lines.append("### Per-Gear Result Plots (FGPG2)\n\n")
+    names = GEAR_ORDER[:3] + GEAR_ORDER[4:] if P1.is_wolfrom else GEAR_ORDER[:3]
+    for name in names:
+        lines.append(f"#### {name}\n")
+        lines.append(f"![](./{name}/Involute/Result1.png)\n")
+        lines.append(f"![](./{name}/Involute/Result2.png)\n")
+        lines.append(f"![](./{name}/Cycloid/Result1.png)\n")
+        lines.append(f"![](./{name}/Cycloid/Result2.png)\n\n")
+
+
+def _append_sensitivity_section(lines: list[str]) -> None:
+    """Append the 7 sensitivity charts: summary bullets + embedded images."""
+    data = sweeps if sweeps else sensitivity.compute_all_sweeps(P1)
+    lines.append("## 민감도 분석 차트 7종 (Sensitivity Analysis Charts)\n\n")
+    lines.extend(sensitivity.format_sensitivity_markdown(data).splitlines(True))
+    for key, name in sensitivity.SENS_CHART_FILES.items():
+        available = (
+            data.get("torque") is not None
+            if key in ("torque_in", "torque_out")
+            else data.get(key) is not None
+        )
+        if not available:
+            continue
+        title = sensitivity.SENS_CHART_TITLES.get(key, name)
+        lines.append(f"### {title}\n")
+        lines.append(f"![]({sensitivity.SENS_CHART_REL_PATHS[key]})\n\n")
+
+
+def _compose_report_markdown(*, full_charts: bool = False) -> str:
+    """Compose the full Markdown report string for the current calculation.
+
+    ``full_charts`` embeds the geometry / per-gear chart images that only the
+    Save action writes; Run keeps to the summary images plus the 7 sensitivity
+    charts so the report matches the files actually present on disk.
+    """
     lines: list[str] = []
     lines.append("# PGS - Planetary Gear Sizing Program\n\n")
     scope = "Total" if P1.is_wolfrom else "Stage1"
@@ -1103,13 +1336,25 @@ def _compose_report_markdown() -> str:
         _append_wolfrom(lines)
     else:
         _append_simple(lines)
+    # Dynamic-vs-static lockup comparison and the detailed loss decomposition.
+    lines.extend(P1.lockup_comparison_markdown_lines())
+    lines.extend(P1.loss_breakdown_markdown_lines())
+    _append_sensitivity_section(lines)
+    _append_geometry_charts(lines, full=full_charts)
     _append_gear_specs(lines)
     return "".join(lines)
 
 
 def build_report(base_dir: str | None = None) -> None:
-    """Compose the Markdown report and render it into the Result textbox."""
+    """Compose the Markdown report and render it into the Result textbox.
+
+    When ``base_dir`` is omitted, the project's ``Result/`` folder is used as
+    the image base so the inline chart images of a previous Run are shown
+    instead of image badges.
+    """
     global report_markdown
+    if base_dir is None and os.path.isdir(DEFAULT_RESULT_DIR):
+        base_dir = DEFAULT_RESULT_DIR
     report_markdown = _compose_report_markdown()
     if _is_tk_text(textbox):
         _render_markdown(textbox, report_markdown, base_dir=base_dir)
@@ -1136,6 +1381,16 @@ def _render_saved_readme(out_dir: str) -> None:
         _update_result_search(jump_first=True)
 
 
+def save_sensitivity_outputs(
+    out_dir: str,
+    *,
+    progress: _ProgressTracker | None = None,
+) -> list[str]:
+    """Render the 7 sensitivity charts (PNG + CSV) into ``out_dir``."""
+    data = sweeps if sweeps else sensitivity.compute_all_sweeps(P1)
+    return sensitivity.save_sensitivity_charts(out_dir, data, progress=progress)
+
+
 def _save_and_show_run_result(
     out_dir: str,
     *,
@@ -1150,6 +1405,7 @@ def _save_and_show_run_result(
     if progress is not None:
         progress.update("Saved README.md", advance=1)
     save_summary_pngs(out_dir, progress=progress)
+    save_sensitivity_outputs(out_dir, progress=progress)
     if progress is not None:
         progress.update("Rendering report...")
     _render_saved_readme(out_dir)
@@ -1164,9 +1420,10 @@ def _save_and_show_result(
 ) -> None:
     """Save all outputs into ``out_dir`` and render its saved README.md."""
     global report_markdown
-    report_markdown = _compose_report_markdown()
+    report_markdown = _compose_report_markdown(full_charts=True)
     save_output(out_dir, progress=progress)
     save_pngs(out_dir, progress=progress)
+    save_sensitivity_outputs(out_dir, progress=progress)
     if progress is not None:
         progress.update("Rendering report...")
     _render_saved_readme(out_dir)
@@ -1282,13 +1539,16 @@ def _pitch_circle_dia(gear: GPG) -> float:
 
 
 def _input_model_gear_row(group: str, component: str, gear: GPG,
-                          center_dist: float, planets: int) -> list[object]:
+                          center_dist: float, planets: int,
+                          tolerance: str = din3967.DEFAULT_TOLERANCE_CODE
+                          ) -> list[object]:
     """Compose one gear data row for the input-model CSV.
 
     The gear objects have already run ``calc()``, so ring gears (Annulus)
     carry a negative shift internally; the shift is negated back here to
     match the design value, and the addendum/dedendum factors are swapped
-    back to their original magnitudes.
+    back to their original magnitudes.  ``tolerance`` is the DIN 3967 fit code
+    selected for the gear's stage (``e1`` / ``e2``).
     """
     is_ring = component == "Annulus"
     return [
@@ -1303,7 +1563,7 @@ def _input_model_gear_row(group: str, component: str, gear: GPG,
         -gear.shift_factor if is_ring else gear.shift_factor,  # Normal shift
         7 if is_ring else 6,          # Quality Grade (ISO): Sun/Planet=6, Annulus=7
         "Default",                      # Material — kept as-is
-        "g26",                          # Tooth Thickness Tolerance — kept as-is
+        tolerance,                      # Gear Tooth Thickness Tolerance (DIN 3967)
         gear.dedendum_factor if is_ring else gear.addendum_factor,   # Addendum
         gear.addendum_factor if is_ring else gear.dedendum_factor,   # Dedendum
         # Edge Radius Factor = Hob end radius C.  calc() swaps the hob and
@@ -1318,21 +1578,25 @@ def _input_model_csv_rows() -> list[list[object]]:
     """Build the rows of the input-model CSV for the current design."""
     center_dist = P1.dc / 2.0
     planets = P1.num_planets
+    code1 = _tolerance_code("e1")
+    code2 = _tolerance_code("e2") if P1.is_wolfrom else code1
 
     rows = [
         _input_model_gear_row("Planetary Gear Set 1", "Sun",
-                              gears["Gs1"], center_dist, planets),
+                              gears["Gs1"], center_dist, planets, code1),
         _input_model_gear_row("Planetary Gear Set 1", "Planet",
-                              gears["Gp1"], center_dist, planets),
+                              gears["Gp1"], center_dist, planets, code1),
         _input_model_gear_row("Planetary Gear Set 1", "Annulus",
-                              gears["Gr1"], center_dist, planets),
+                              gears["Gr1"], center_dist, planets, code1),
     ]
     stage2 = P1.is_wolfrom
     if stage2:
         rows.append(_input_model_gear_row("Planetary Gear Set 2", "Planet",
-                                          gears["Gp2"], center_dist, planets))
+                                          gears["Gp2"], center_dist, planets,
+                                          code2))
         rows.append(_input_model_gear_row("Planetary Gear Set 2", "Annulus",
-                                          gears["Gr2"], center_dist, planets))
+                                          gears["Gr2"], center_dist, planets,
+                                          code2))
 
     # Carrier pin: the smaller of the planet pitch-circle dia minus ten
     # times the matching planet's module (fractional part truncated).
@@ -1398,6 +1662,8 @@ def toggle_simple_fields() -> None:
     entries["m2"].configure(state=state)
     entries["Gp2X"].configure(state=state)
     entries["mu_b_c"].configure(state=state)
+    # Stage-2 tolerance class is unused for a Simple gear set.
+    entries["e2"].configure(state="disabled" if is_simple else "readonly")
     plot_cb = entries["PlotOption"]
     if is_simple:
         plot_cb.configure(values=PLOT_OPTIONS_SIMPLE)
@@ -1425,19 +1691,23 @@ REPORT_KEY_TO_ENTRY = {
     "Gs1.X": "Gs1X",
     "Gp1.X": "Gp1X",
     "Gp2.X": "Gp2X",
-    "B": "B",
+    "e1": "e1",
+    "e2": "e2",
     "A": "A",
     "D": "D",
     "alpha": "alpha",
     "C": "C",
     "E": "E",
     "mu": "mu",
+    "mu_s": "mu_s",
+    "mu_r": "mu_r",
     "mu_b_in": "mu_b_in",
     "mu_b_p": "mu_b_p",
     "mu_b_c": "mu_b_c",
     "mu_b_out": "mu_b_out",
     "zeta_s": "seal",
     "kc": "churn",
+    "T_in": "T_in",
 }
 
 
@@ -1512,8 +1782,29 @@ def _apply_report_values(values: dict[str, str]) -> bool:
             except ValueError:
                 continue
             entries[entry_key].set(_format_loss_option(entry_key, number))
+        elif entry_key in TOLERANCE_ENTRY_KEYS:
+            code = str(value).strip().lower()
+            if code not in din3967.TOLERANCE_OPTIONS:
+                code = din3967.DEFAULT_TOLERANCE_CODE
+            entries[entry_key].set(code)
         else:
             _set_entry_text(entry_key, value)
+
+    # Legacy reports predate the two-regime (dynamic / static breakaway) loss
+    # model, the rated-torque input and the DIN 3967 tolerance select boxes.
+    # When such a report did load other parameters, reset the missing ones to
+    # the defaults instead of silently keeping stale widget values.
+    if applied:
+        for key in ("mu_s", "mu_r", "T_in", "e1", "e2"):
+            if key in values or key not in entries:
+                continue
+            default = DEFAULT_INPUTS[key]
+            if key in LOSS_PRESETS:
+                entries[key].set(_format_loss_option(key, float(default)))
+            elif key in TOLERANCE_ENTRY_KEYS:
+                entries[key].set(str(default))
+            else:
+                _set_entry_text(key, str(default))
     return applied
 
 
@@ -1688,6 +1979,8 @@ def init_parameters() -> None:
             w.set(PLOT_CODE_TO_LABEL[default])
         elif key in LOSS_PRESETS:
             w.set(_format_loss_option(key, default))
+        elif key in TOLERANCE_ENTRY_KEYS:   # read-only combobox
+            w.set(str(default))
         elif hasattr(w, "set"):        # ttk.Combobox
             w.set(str(default))
         else:                          # ttk.Entry
@@ -1771,6 +2064,11 @@ def _build_field(parent, row, key, label_text, hint_text, hint_below) -> int:
     entries[key + "_LABEL"] = lbl
     if key == "TYPE":
         entry = ttk.Combobox(parent, values=TYPE_LABELS,
+                             width=20, state="readonly")
+    elif key in TOLERANCE_ENTRY_KEYS:
+        # DIN 3967 fit code: read-only select box (g21 … g28).  The backlash
+        # factor B is derived from the selected class and is not typed in.
+        entry = ttk.Combobox(parent, values=list(din3967.TOLERANCE_OPTIONS),
                              width=20, state="readonly")
     elif key in LOSS_PRESET_OPTIONS:
         entry = ttk.Combobox(parent, values=LOSS_PRESET_OPTIONS[key],

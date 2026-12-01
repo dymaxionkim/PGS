@@ -21,6 +21,11 @@ STANDARD_PRESSURE_ANGLE: float = 20.0
 MIN_RIM_FOR_TRIMMING: float = 16.0
 ROUND_PRECISION: int = 6
 DEFAULT_FRICTION_COEFF: float = 0.08
+# Tooth-surface static (breakaway) sliding friction.  Grease contact at
+# standstill is typically 1.5x the dynamic value (0.08 -> 0.12).
+DEFAULT_STATIC_FRICTION_COEFF: float = 0.12
+# Tooth-surface rolling friction for a precision-ground flank (Ra ~= 0.4 um).
+DEFAULT_ROLLING_FRICTION_COEFF: float = 0.0015
 DEFAULT_BEARING_COEFF: float = 0.002
 DEFAULT_BEARING_COEFF_INPUT: float = DEFAULT_BEARING_COEFF
 DEFAULT_BEARING_COEFF_PLANET: float = DEFAULT_BEARING_COEFF
@@ -28,6 +33,12 @@ DEFAULT_BEARING_COEFF_CARRIER: float = DEFAULT_BEARING_COEFF
 DEFAULT_BEARING_COEFF_OUTPUT: float = 0.005
 DEFAULT_SEAL_LOSS: float = 0.0
 DEFAULT_CHURNING_COEFF: float = 0.005
+# Rated input-shaft torque [Nm] used as the load reference of the torque
+# sensitivity charts (the matching output reference is T_in * |i|).
+DEFAULT_RATED_INPUT_TORQUE: float = 5.0
+# Minimum reference output torque [Nm] used by the no-load backdrive chart so
+# that a 0 Nm reference does not collapse the whole curve.
+STATIC_BREAKAWAY_MIN_T_OUT_REF: float = 0.1
 CHURNING_REF_SPEED_RPM: float = 1000.0
 BACKDRIVE_MARGINAL_THRESHOLD: float = 0.20
 
@@ -40,6 +51,35 @@ class MeshLossInfo:
     loss_factor_hv: float = 1.0
     geom_factor_k: float = 0.0
     efficiency: float = 1.0
+    used_fallback: bool = False
+
+
+@dataclass
+class MeshLossDetail:
+    """Single-mesh sliding (dynamic & static) plus rolling friction loss detail.
+
+    ``k_slide`` (``geom_factor_k``) and ``k_roll`` (``rolling_factor_k``) are
+    the dimensionless leverage factors of the two loss mechanisms:
+
+        eta_mesh = max(0, 1 - mu_slide * k_slide - mu_roll * k_roll)
+
+    ``k_slide = pi * (1/z1 +/- 1/z2) * Hv`` is the classic Ohlendorf sliding
+    factor, while ``k_roll`` integrates the rolling term over the exact active
+    contact path with the same piecewise load sharing ``w(s) = 1/N(s)``:
+
+        k_roll = tan(a_w) + pi * (1/z1 -/+ 1/z2) * s_bar
+    """
+
+    contact_ratio: float = 0.0
+    loss_factor_hv: float = 1.0
+    geom_factor_k: float = 0.0
+    mean_s_w: float = 0.0
+    rolling_factor_k: float = 0.0
+    slide_loss_dyn: float = 0.0
+    slide_loss_stat: float = 0.0
+    roll_loss: float = 0.0
+    efficiency_dyn: float = 1.0
+    efficiency_stat: float = 1.0
     used_fallback: bool = False
 
 
@@ -99,6 +139,48 @@ class EfficiencyResult:
     def conclusion(self) -> str:
         """Two-tier backdrivability conclusion ('Possible' / 'Not Possible')."""
         return "Possible" if self.backdrivable else "Not Possible"
+
+
+def classify_breakaway_risk(
+    dyn_res: EfficiencyResult,
+    stat_res: EfficiencyResult,
+) -> tuple[str, str]:
+    """Classify the combined dynamic vs. static-breakaway backdrivability state.
+
+    Returns ``(code, description)`` where ``code`` is one of:
+
+    - ``singular``          : kinematic speed ratio is infinite (l2 = 1).
+    - ``self_locking``      : both the dynamic and the static case lock.
+    - ``breakaway_lock``    : runs backdrivable, but the standstill breakaway
+                              locks (stick-slip risk at start of reverse drive).
+    - ``speed_drag_lock``   : dynamic case locks because of churning drag at
+                              speed, while the standstill breakaway is possible.
+    - ``breakaway_marginal``: static breakaway works but with < 20% margin.
+    - ``good``              : dynamic running and static breakaway both smooth.
+    """
+    if dyn_res.singular or stat_res.singular:
+        return "singular", "Singular (l2 = 1)"
+    if not dyn_res.backdrivable and not stat_res.backdrivable:
+        return "self_locking", "Self-Locking (dynamic and static breakaway both lock)"
+    if dyn_res.backdrivable and not stat_res.backdrivable:
+        return (
+            "breakaway_lock",
+            "Breakaway Lock (backdrivable while running, but self-locks at "
+            "standstill breakaway / stick-slip risk)",
+        )
+    if not dyn_res.backdrivable and stat_res.backdrivable:
+        return (
+            "speed_drag_lock",
+            "Speed-Drag Lock (churning drag locks the running case while the "
+            "standstill breakaway stays possible)",
+        )
+    if stat_res.backdrive_tier == "Marginal":
+        return (
+            "breakaway_marginal",
+            "Breakaway Marginal (static breakaway possible but below the 20% "
+            "reverse-efficiency margin)",
+        )
+    return "good", "Good (dynamic running and static breakaway both backdrivable)"
 
 
 def ring_shift_factor(
@@ -190,7 +272,74 @@ def _hv_piecewise(s_start: float, s_end: float) -> float:
     return float(hv)
 
 
-def _calc_mesh_loss_ext(
+def _mean_s_piecewise(s_start: float, s_end: float) -> float:
+    """Weighted mean contact coordinate ``s_bar = integral w(s) * s ds``.
+
+    Uses the exact same piecewise equal load sharing ``w(s) = 1 / N(s)`` as
+    :func:`_hv_piecewise`.  For symmetric meshes (``s_start = -s_end``),
+    ``s_bar == 0.0`` identically, so the rolling factor reduces to
+    ``tan(a_w)`` exactly as in the classic rolling-loss formulation.
+    """
+    eps_a = s_end - s_start
+    if eps_a <= 0.0:
+        return 0.0
+    if eps_a < 1.0:
+        return float(0.5 * (s_start + s_end))
+
+    n = int(np.floor(eps_a))
+    frac = eps_a - n
+
+    pts: list[float] = [s_start, s_end]
+    for k in range(n + 1):
+        p1 = s_start + k
+        if s_start < p1 < s_end:
+            pts.append(p1)
+        if frac > 1e-12:
+            p2 = s_start + k + frac
+            if s_start < p2 < s_end:
+                pts.append(p2)
+    pts.sort()
+
+    s_bar = 0.0
+    for a, b in zip(pts[:-1], pts[1:]):
+        if b - a <= 1e-12:
+            continue
+        mid_u = 0.5 * (a + b) - s_start
+        rem = mid_u - np.floor(mid_u)
+        n_pairs = (n + 1) if (frac > 1e-12 and rem < frac) else n
+        s_bar += 0.5 * (b * b - a * a) / n_pairs
+    return float(s_bar)
+
+
+def _mesh_detail_fallback(
+    base_slide: float,
+    tan_a0: float,
+    mu_d: float,
+    mu_s: float,
+    mu_r: float,
+) -> MeshLossDetail:
+    """Degenerate-geometry mesh fallback (``Hv = 1.0``, ``k_roll = tan(a0)``)."""
+    k_s = float(base_slide)
+    k_r = float(tan_a0)
+    sl_d = mu_d * k_s
+    sl_s = mu_s * k_s
+    rl = mu_r * k_r
+    return MeshLossDetail(
+        contact_ratio=0.0,
+        loss_factor_hv=1.0,
+        geom_factor_k=k_s,
+        mean_s_w=0.0,
+        rolling_factor_k=k_r,
+        slide_loss_dyn=sl_d,
+        slide_loss_stat=sl_s,
+        roll_loss=rl,
+        efficiency_dyn=max(0.0, 1.0 - sl_d - rl),
+        efficiency_stat=max(0.0, 1.0 - sl_s - rl),
+        used_fallback=True,
+    )
+
+
+def _calc_mesh_detail_ext(
     z1: float,
     x1: float,
     z2: float,
@@ -199,17 +348,19 @@ def _calc_mesh_loss_ext(
     dc: float,
     addendum: float,
     alpha_deg: float,
-    mu: float,
-) -> MeshLossInfo:
-    """External gear mesh sliding loss (Sun1-Planet1)."""
+    mu_d: float,
+    mu_s: float,
+    mu_r: float,
+) -> MeshLossDetail:
+    """External gear mesh (Sun1-Planet1) sliding (dyn/stat) + rolling loss."""
     if z1 <= 0.0 or z2 <= 0.0 or module <= 0.0 or dc <= 0.0:
-        return MeshLossInfo(used_fallback=True)
-    base_geom = np.pi * (1.0 / z1 + 1.0 / z2)
+        return MeshLossDetail(used_fallback=True)
+    base_slide = float(np.pi * (1.0 / z1 + 1.0 / z2))
     a0 = np.deg2rad(alpha_deg)
-    cos_a0 = np.cos(a0)
+    cos_a0 = float(np.cos(a0))
+    tan_a0 = max(0.0, float(np.tan(a0))) if cos_a0 > 1e-6 else 0.0
     if cos_a0 <= 0.0:
-        k = float(base_geom)
-        return MeshLossInfo(0.0, 1.0, k, max(0.0, 1.0 - mu * k), True)
+        return _mesh_detail_fallback(base_slide, tan_a0, mu_d, mu_s, mu_r)
 
     aw_cd = dc / 2.0
     rb1 = 0.5 * module * z1 * cos_a0
@@ -217,28 +368,43 @@ def _calc_mesh_loss_ext(
     cos_aw = (rb1 + rb2) / aw_cd
     ra1 = module * (0.5 * z1 + x1 + addendum)
     ra2 = module * (0.5 * z2 + x2 + addendum)
-    pb = np.pi * module * cos_a0
+    pb = float(np.pi * module * cos_a0)
 
     if not (0.0 < cos_aw < 1.0) or ra1 <= rb1 or ra2 <= rb2 or pb <= 0.0:
-        k = float(base_geom)
-        return MeshLossInfo(0.0, 1.0, k, max(0.0, 1.0 - mu * k), True)
+        return _mesh_detail_fallback(base_slide, tan_a0, mu_d, mu_s, mu_r)
 
-    aw = np.arccos(cos_aw)
-    tan_aw = np.tan(aw)
-    eps1 = (np.sqrt(ra2 * ra2 - rb2 * rb2) - rb2 * tan_aw) / pb
-    eps2 = (np.sqrt(ra1 * ra1 - rb1 * rb1) - rb1 * tan_aw) / pb
-    eps_a = float(eps1 + eps2)
+    aw = float(np.arccos(cos_aw))
+    tan_aw = float(np.tan(aw))
+    eps1 = float((np.sqrt(ra2 * ra2 - rb2 * rb2) - rb2 * tan_aw) / pb)
+    eps2 = float((np.sqrt(ra1 * ra1 - rb1 * rb1) - rb1 * tan_aw) / pb)
+    eps_a = eps1 + eps2
     if eps_a <= 0.0:
-        k = float(base_geom)
-        return MeshLossInfo(0.0, 1.0, k, max(0.0, 1.0 - mu * k), True)
+        return _mesh_detail_fallback(base_slide, tan_a0, mu_d, mu_s, mu_r)
 
-    hv = _hv_piecewise(-float(eps1), float(eps2))
-    k = float(base_geom * hv)
-    eta = max(0.0, 1.0 - mu * k)
-    return MeshLossInfo(eps_a, hv, k, eta, False)
+    hv = float(_hv_piecewise(-eps1, eps2))
+    mean_s = _mean_s_piecewise(-eps1, eps2)
+    k_s = float(base_slide * hv)
+    # External mesh: the rolling speed difference scales with 1/z1 - 1/z2.
+    k_r = max(0.0, float(tan_aw + np.pi * (1.0 / z1 - 1.0 / z2) * mean_s))
+    sl_d = mu_d * k_s
+    sl_s = mu_s * k_s
+    rl = mu_r * k_r
+    return MeshLossDetail(
+        contact_ratio=eps_a,
+        loss_factor_hv=hv,
+        geom_factor_k=k_s,
+        mean_s_w=mean_s,
+        rolling_factor_k=k_r,
+        slide_loss_dyn=sl_d,
+        slide_loss_stat=sl_s,
+        roll_loss=rl,
+        efficiency_dyn=max(0.0, 1.0 - sl_d - rl),
+        efficiency_stat=max(0.0, 1.0 - sl_s - rl),
+        used_fallback=False,
+    )
 
 
-def _calc_mesh_loss_int(
+def _calc_mesh_detail_int(
     zp: float,
     xp: float,
     zr_pos: float,
@@ -247,17 +413,19 @@ def _calc_mesh_loss_int(
     dc: float,
     addendum: float,
     alpha_deg: float,
-    mu: float,
-) -> MeshLossInfo:
-    """Internal gear mesh sliding loss (Planet-Ring, ``zr_pos > zp > 0``)."""
+    mu_d: float,
+    mu_s: float,
+    mu_r: float,
+) -> MeshLossDetail:
+    """Internal gear mesh (Planet-Ring, ``zr_pos > zp > 0``) slide + rolling loss."""
     if zp <= 0.0 or zr_pos <= zp or module <= 0.0 or dc <= 0.0:
-        return MeshLossInfo(used_fallback=True)
-    base_geom = np.pi * (1.0 / zp - 1.0 / zr_pos)
+        return MeshLossDetail(used_fallback=True)
+    base_slide = float(np.pi * (1.0 / zp - 1.0 / zr_pos))
     a0 = np.deg2rad(alpha_deg)
-    cos_a0 = np.cos(a0)
+    cos_a0 = float(np.cos(a0))
+    tan_a0 = max(0.0, float(np.tan(a0))) if cos_a0 > 1e-6 else 0.0
     if cos_a0 <= 0.0:
-        k = float(base_geom)
-        return MeshLossInfo(0.0, 1.0, k, max(0.0, 1.0 - mu * k), True)
+        return _mesh_detail_fallback(base_slide, tan_a0, mu_d, mu_s, mu_r)
 
     aw_cd = dc / 2.0
     rbp = 0.5 * module * zp * cos_a0
@@ -267,25 +435,41 @@ def _calc_mesh_loss_int(
     # Internal ring gear tip circle (innermost tooth tip radius):
     # GPG negates xr_pre internally, so post-convention shift is -xr_pre.
     rar = module * (0.5 * zr_pos - xr_pre - addendum)
-    pb = np.pi * module * cos_a0
+    pb = float(np.pi * module * cos_a0)
 
     if not (0.0 < cos_aw < 1.0) or rap <= rbp or rar <= rbr or pb <= 0.0:
-        k = float(base_geom)
-        return MeshLossInfo(0.0, 1.0, k, max(0.0, 1.0 - mu * k), True)
+        return _mesh_detail_fallback(base_slide, tan_a0, mu_d, mu_s, mu_r)
 
-    aw = np.arccos(cos_aw)
-    tan_aw = np.tan(aw)
-    eps_p = (np.sqrt(rap * rap - rbp * rbp) - rbp * tan_aw) / pb
-    eps_r = (rbr * tan_aw - np.sqrt(rar * rar - rbr * rbr)) / pb
-    eps_a = float(eps_p + eps_r)
+    aw = float(np.arccos(cos_aw))
+    tan_aw = float(np.tan(aw))
+    eps_p = float((np.sqrt(rap * rap - rbp * rbp) - rbp * tan_aw) / pb)
+    eps_r = float((rbr * tan_aw - np.sqrt(rar * rar - rbr * rbr)) / pb)
+    eps_a = eps_p + eps_r
     if eps_a <= 0.0:
-        k = float(base_geom)
-        return MeshLossInfo(0.0, 1.0, k, max(0.0, 1.0 - mu * k), True)
+        return _mesh_detail_fallback(base_slide, tan_a0, mu_d, mu_s, mu_r)
 
-    hv = _hv_piecewise(-float(eps_r), float(eps_p))
-    k = float(base_geom * hv)
-    eta = max(0.0, 1.0 - mu * k)
-    return MeshLossInfo(eps_a, hv, k, eta, False)
+    hv = float(_hv_piecewise(-eps_r, eps_p))
+    mean_s = _mean_s_piecewise(-eps_r, eps_p)
+    k_s = float(base_slide * hv)
+    # Internal mesh: both flanks curve the same way, so the rolling speed
+    # difference scales with 1/zp + 1/zr.
+    k_r = max(0.0, float(tan_aw + np.pi * (1.0 / zp + 1.0 / zr_pos) * mean_s))
+    sl_d = mu_d * k_s
+    sl_s = mu_s * k_s
+    rl = mu_r * k_r
+    return MeshLossDetail(
+        contact_ratio=eps_a,
+        loss_factor_hv=hv,
+        geom_factor_k=k_s,
+        mean_s_w=mean_s,
+        rolling_factor_k=k_r,
+        slide_loss_dyn=sl_d,
+        slide_loss_stat=sl_s,
+        roll_loss=rl,
+        efficiency_dyn=max(0.0, 1.0 - sl_d - rl),
+        efficiency_stat=max(0.0, 1.0 - sl_s - rl),
+        used_fallback=False,
+    )
 
 
 @dataclass
@@ -321,14 +505,22 @@ class PGS:
         self.shift_p1: float = 0.0
         self.shift_p2: float = 0.0
         self.addendum_factor: float = 1.0
+        # Tooth-surface friction: dynamic sliding (running), static sliding
+        # (standstill breakaway) and rolling.
         self.friction_coeff: float = DEFAULT_FRICTION_COEFF
+        self.static_friction_coeff: float = DEFAULT_STATIC_FRICTION_COEFF
+        self.rolling_friction_coeff: float = DEFAULT_ROLLING_FRICTION_COEFF
         self.bearing_coeff_input: float = DEFAULT_BEARING_COEFF_INPUT
         self.bearing_coeff_planet: float = DEFAULT_BEARING_COEFF_PLANET
         self.bearing_coeff_carrier: float = DEFAULT_BEARING_COEFF_CARRIER
         self.bearing_coeff_output: float = DEFAULT_BEARING_COEFF_OUTPUT
         self.seal_loss: float = DEFAULT_SEAL_LOSS
         self.churning_coeff: float = DEFAULT_CHURNING_COEFF
+        # Rated input-shaft speed [rpm] and rated input-shaft torque [Nm].
+        # ``ns1`` is the rated speed; the rated torque only sets the load
+        # reference of the sensitivity charts (T_out,ref = T_in * |i|).
         self.ns1: float = 1000.0
+        self.rated_input_torque: float = DEFAULT_RATED_INPUT_TORQUE
         # --- Stage-1 teeth & diameters ---
         self.zr1: float = 0.0
         self.zp1: float = 0.0
@@ -379,8 +571,11 @@ class PGS:
         self.n_rf_planet: float = 0.0
         # --- Efficiency & backdrivability ---
         self.mesh_losses: dict[str, MeshLossInfo] = {}
+        self.mesh_losses_detail: dict[str, MeshLossDetail] = {}
+        self.mesh_losses_static: dict[str, MeshLossInfo] = {}
         self.loss_breakdown: LossBreakdown = LossBreakdown()
         self.eff: dict[str, EfficiencyResult] = {}
+        self.eff_static: dict[str, EfficiencyResult] = {}
         # --- Check results ---
         self.checks: CheckResult = CheckResult()
 
@@ -837,9 +1032,51 @@ class PGS:
             sun_pitch_vel=sun_pitch_vel,
         )
 
+    @staticmethod
+    def _to_std_mesh(info: MeshLossDetail, *, static: bool) -> MeshLossInfo:
+        """Convert a :class:`MeshLossDetail` to the legacy ``MeshLossInfo`` shape."""
+        return MeshLossInfo(
+            contact_ratio=info.contact_ratio,
+            loss_factor_hv=info.loss_factor_hv,
+            geom_factor_k=info.geom_factor_k,
+            efficiency=info.efficiency_stat if static else info.efficiency_dyn,
+            used_fallback=info.used_fallback,
+        )
+
+    @property
+    def primary_config_key(self) -> str:
+        """Primary lockup key: Type-3K for Wolfrom, Ring1-Fixed for Simple."""
+        return "type_3k" if self.is_wolfrom else "ring1_fixed"
+
+    @property
+    def primary_efficiency(self) -> EfficiencyResult | None:
+        """Dynamic (running) efficiency result of the primary lockup config."""
+        return self.eff.get(self.primary_config_key)
+
+    @property
+    def primary_efficiency_static(self) -> EfficiencyResult | None:
+        """Static breakaway efficiency result of the primary lockup config."""
+        return self.eff_static.get(self.primary_config_key)
+
     def _calc_efficiency(self) -> None:
-        """Compute expected meshing, bearing, seal & churning efficiency."""
-        mu = max(0.0, float(self.friction_coeff))
+        """Compute running (dynamic) and standstill (static breakaway) efficiency.
+
+        Three tooth-surface friction regimes are evaluated on the same geometry:
+
+        - **Dynamic sliding** (``friction_coeff`` = ``mu_d``): normal running.
+        - **Static sliding** (``static_friction_coeff`` = ``mu_s``): standstill
+          breakaway, evaluated with ``ns1 = 0`` so that the churning loss is
+          exactly zero.
+        - **Rolling** (``rolling_friction_coeff`` = ``mu_r``): acts in both
+          regimes and is folded into every single-mesh efficiency.
+
+        Setting ``mu_r = 0`` and ``mu_s = mu_d`` reproduces the previous
+        (pure sliding) model exactly.
+        """
+        mu_d = max(0.0, float(self.friction_coeff))
+        mu_s = max(0.0, float(self.static_friction_coeff))
+        mu_r = max(0.0, float(self.rolling_friction_coeff))
+
         zr1_pos = -self.zr1
         xr1 = (
             ring_shift_factor(
@@ -849,18 +1086,22 @@ class PGS:
             if self.dc > 0.0 and zr1_pos > self.zp1 > 0.0
             else 0.0
         )
-        m1_ext = _calc_mesh_loss_ext(
+        m1 = _calc_mesh_detail_ext(
             self.zs1, self.shift_s1, self.zp1, self.shift_p1,
             self.module1, self.dc, self.addendum_factor,
-            self.pressure_angle, mu,
+            self.pressure_angle, mu_d, mu_s, mu_r,
         )
-        m2_int = _calc_mesh_loss_int(
+        m2 = _calc_mesh_detail_int(
             self.zp1, self.shift_p1, zr1_pos, xr1,
             self.module1, self.dc, self.addendum_factor,
-            self.pressure_angle, mu,
+            self.pressure_angle, mu_d, mu_s, mu_r,
         )
         self.loss_breakdown = self._calc_loss_breakdown()
 
+        detail: dict[str, MeshLossDetail] = {
+            "Gs1-Gp1": m1,
+            "Gp1-Gr1": m2,
+        }
         if self.is_wolfrom:
             zr2_pos = -self.zr2
             xr2 = (
@@ -871,34 +1112,50 @@ class PGS:
                 if self.dc > 0.0 and zr2_pos > self.zp2 > 0.0
                 else 0.0
             )
-            m3_int = _calc_mesh_loss_int(
+            detail["Gp2-Gr2"] = _calc_mesh_detail_int(
                 self.zp2, self.shift_p2, zr2_pos, xr2,
                 self.module2, self.dc, self.addendum_factor,
-                self.pressure_angle, mu,
+                self.pressure_angle, mu_d, mu_s, mu_r,
             )
-            self.mesh_losses = {
-                "Gs1-Gp1": m1_ext,
-                "Gp1-Gr1": m2_int,
-                "Gp2-Gr2": m3_int,
-            }
-            self._calc_efficiency_wolfrom(m1_ext, m2_int, m3_int)
-        else:
-            self.mesh_losses = {
-                "Gs1-Gp1": m1_ext,
-                "Gp1-Gr1": m2_int,
-            }
-            self._calc_efficiency_simple(m1_ext, m2_int)
 
-    def _calc_efficiency_wolfrom(
+        self.mesh_losses_detail = detail
+        self.mesh_losses = {
+            key: self._to_std_mesh(value, static=False)
+            for key, value in detail.items()
+        }
+        self.mesh_losses_static = {
+            key: self._to_std_mesh(value, static=True)
+            for key, value in detail.items()
+        }
+
+        if self.is_wolfrom:
+            meshes = (detail["Gs1-Gp1"], detail["Gp1-Gr1"], detail["Gp2-Gr2"])
+            self.eff = self._eval_wolfrom_regime(*meshes, is_static=False)
+            self.eff_static = self._eval_wolfrom_regime(*meshes, is_static=True)
+        else:
+            meshes = (detail["Gs1-Gp1"], detail["Gp1-Gr1"])
+            self.eff = self._eval_simple_regime(*meshes, is_static=False)
+            self.eff_static = self._eval_simple_regime(*meshes, is_static=True)
+
+    def _eval_wolfrom_regime(
         self,
-        m1: MeshLossInfo,
-        m2: MeshLossInfo,
-        m3: MeshLossInfo,
-    ) -> None:
+        m1: MeshLossDetail,
+        m2: MeshLossDetail,
+        m3: MeshLossDetail,
+        *,
+        is_static: bool,
+    ) -> dict[str, EfficiencyResult]:
+        """Evaluate every Wolfrom lockup for one friction regime."""
         lb = self.loss_breakdown
-        e1 = max(0.0, m1.efficiency - lb.bearing_mesh1)
-        e2 = max(0.0, m2.efficiency - lb.bearing_mesh2)
-        e3 = max(0.0, m3.efficiency - lb.bearing_mesh3)
+        eff1 = m1.efficiency_stat if is_static else m1.efficiency_dyn
+        eff2 = m2.efficiency_stat if is_static else m2.efficiency_dyn
+        eff3 = m3.efficiency_stat if is_static else m3.efficiency_dyn
+
+        # Planet-pin bearing and tooth rolling loss both live inside the
+        # carrier power loop, so both are subtracted from each mesh.
+        e1 = max(0.0, eff1 - lb.bearing_mesh1)
+        e2 = max(0.0, eff2 - lb.bearing_mesh2)
+        e3 = max(0.0, eff3 - lb.bearing_mesh3)
         # External support bearings per lockup configuration:
         # - Type-3K (Carrier Free, Ring2 Output): Input + Carrier + Output(Ring2)
         # - Ring2 Fixed (Carrier Output): Input + Output(Carrier) once (no double-count)
@@ -910,7 +1167,8 @@ class PGS:
         )
         eta_ext_r2f = lb.bearing_input_eff * lb.bearing_output_carrier_eff
         eta_ext_cf = lb.bearing_input_eff * lb.bearing_output_ring_eff
-        parasitic = lb.seal_loss + lb.churning_loss
+        # At standstill breakaway (ns1 = 0) the churning loss is strictly zero.
+        parasitic = lb.seal_loss if is_static else (lb.seal_loss + lb.churning_loss)
         l1, l2 = self.l1, self.l2
 
         # Config A: Type-3K (Carrier Free, Ring1 Fixed, Ring2 Output)
@@ -943,10 +1201,15 @@ class PGS:
             eta_r_load = eta_ext_3k * eta_r_core if eta_r_core > 0.0 else eta_r_core
             eta_f_tot = max(0.0, eta_f_load - parasitic)
             eta_r_tot = eta_r_load - parasitic
+            # The rolling loss rolls into the same carrier-loop budget as the
+            # planet-pin bearing loss, so it shifts the self-locking threshold
+            # mu_lock exactly like psi_b does.
             mu_lock = self._solve_mu_lock_wolfrom(
                 l1, l2,
                 m1.geom_factor_k, m2.geom_factor_k, m3.geom_factor_k,
-                lb.bearing_mesh1, lb.bearing_mesh2, lb.bearing_mesh3,
+                lb.bearing_mesh1 + m1.roll_loss,
+                lb.bearing_mesh2 + m2.roll_loss,
+                lb.bearing_mesh3 + m3.roll_loss,
                 eta_ext_3k, parasitic,
             )
             eff_3k = self._build_eff_result(
@@ -985,7 +1248,7 @@ class PGS:
             parasitic=parasitic,
         )
 
-        self.eff = {
+        return {
             "type_3k": eff_3k,
             "ring2_fixed": eff_b,
             "carrier_fixed": eff_c,
@@ -997,13 +1260,16 @@ class PGS:
         eta_r_core: float,
         eta_ext: float,
         stage_ratio: float,
+        *,
+        is_static: bool = False,
     ) -> tuple[list[float], list[float]]:
         """Compute 1-, 2- and 3-stage Simple total efficiencies.
 
         Per-stage core (mesh + planet pin bearing) efficiencies multiply per
         stage, external input/output shaft bearings and housing seal loss apply
         once, and each downstream stage's churning loss scales down with
-        ``1 / stage_ratio**(2*j)``.
+        ``1 / stage_ratio**(2*j)``.  In the static breakaway regime the
+        churning term is dropped entirely (``ns1 = 0``).
         """
         lb = self.loss_breakdown
         r = max(1.0, abs(stage_ratio))
@@ -1011,35 +1277,43 @@ class PGS:
         rev: list[float] = []
         churn_acc = 0.0
         for stage in range(1, 4):
-            churn_acc += lb.churning_loss / (r ** (2 * (stage - 1)))
-            parasitic_k = lb.seal_loss + churn_acc
+            if is_static:
+                parasitic_k = lb.seal_loss
+            else:
+                churn_acc += lb.churning_loss / (r ** (2 * (stage - 1)))
+                parasitic_k = lb.seal_loss + churn_acc
             ef_k = max(0.0, eta_ext * (eta_f_core ** stage) - parasitic_k)
             er_k = eta_ext * (eta_r_core ** stage) - parasitic_k
             fwd.append(ef_k)
             rev.append(er_k)
         return fwd, rev
 
-    def _calc_efficiency_simple(
+    def _eval_simple_regime(
         self,
-        m1: MeshLossInfo,
-        m2: MeshLossInfo,
-    ) -> None:
+        m1: MeshLossDetail,
+        m2: MeshLossDetail,
+        *,
+        is_static: bool,
+    ) -> dict[str, EfficiencyResult]:
+        """Evaluate every Simple lockup for one friction regime."""
         lb = self.loss_breakdown
-        e1 = max(0.0, m1.efficiency - lb.bearing_mesh1)
-        e2 = max(0.0, m2.efficiency - lb.bearing_mesh2)
+        eff1 = m1.efficiency_stat if is_static else m1.efficiency_dyn
+        eff2 = m2.efficiency_stat if is_static else m2.efficiency_dyn
+        e1 = max(0.0, eff1 - lb.bearing_mesh1)
+        e2 = max(0.0, eff2 - lb.bearing_mesh2)
         e0 = e1 * e2
         # External support bearings:
         # - Carrier Fixed (Ring1 Output): Input + Output(Ring1) (Carrier stationary)
         # - Ring1 Fixed (Carrier Output): Input + Output(Carrier) once (no double-count)
         eta_ext_cf = lb.bearing_input_eff * lb.bearing_output_ring_eff
         eta_ext_rf = lb.bearing_input_eff * lb.bearing_output_carrier_eff
-        parasitic = lb.seal_loss + lb.churning_loss
+        parasitic = lb.seal_loss if is_static else (lb.seal_loss + lb.churning_loss)
         p = (-self.zr1) / self.zs1 if self.zs1 > 0.0 else 0.0
 
         # Config 1: Carrier Fixed, Ring1 Output (star train)
         eta_cf_load = eta_ext_cf * e0
         cf_fwd, cf_rev = self._simple_stage_efficiencies(
-            e0, e0, eta_ext_cf, self.g4
+            e0, e0, eta_ext_cf, self.g4, is_static=is_static
         )
         eff_cf = self._build_eff_result(
             cf_fwd[0], cf_rev[0],
@@ -1056,7 +1330,8 @@ class PGS:
         eta_f_rf_load = eta_ext_rf * eta_f_rf_core
         eta_r_rf_load = eta_ext_rf * eta_r_rf_core
         rf_fwd, rf_rev = self._simple_stage_efficiencies(
-            eta_f_rf_core, eta_r_rf_core, eta_ext_rf, self.g3
+            eta_f_rf_core, eta_r_rf_core, eta_ext_rf, self.g3,
+            is_static=is_static,
         )
         eff_rf = self._build_eff_result(
             rf_fwd[0], rf_rev[0],
@@ -1067,10 +1342,24 @@ class PGS:
             stages_reverse=rf_rev,
         )
 
-        self.eff = {
+        return {
             "carrier_fixed": eff_cf,
             "ring1_fixed": eff_rf,
         }
+
+    def breakaway_risk(self) -> tuple[str, str]:
+        """Classify the primary lockup's dynamic-vs-static backdrivability state.
+
+        Returns ``(code, description)`` where ``code`` is one of ``singular``,
+        ``self_locking``, ``breakaway_lock``, ``breakaway_marginal``,
+        ``speed_drag_lock`` or ``good``.
+        """
+        dyn = self.primary_efficiency
+        stat = self.primary_efficiency_static
+        if dyn is None or stat is None:
+            return "singular", "N/A (no result)"
+        return classify_breakaway_risk(dyn, stat)
+
 
     @staticmethod
     def _fmt_pct(value: float | None, *, clamp_zero: bool = False) -> str:
@@ -1081,26 +1370,34 @@ class PGS:
         return f"{value * 100.0:.2f} [%]"
 
     def _mesh_summary_text(self) -> str:
-        names = list(self.mesh_losses.keys())
-        effs = " / ".join(
-            f"{self.mesh_losses[n].efficiency * 100.0:.2f}%" for n in names
+        names = list(self.mesh_losses_detail.keys())
+        dyn = " / ".join(
+            f"{self.mesh_losses_detail[n].efficiency_dyn * 100.0:.2f}%"
+            for n in names
+        )
+        stat = " / ".join(
+            f"{self.mesh_losses_detail[n].efficiency_stat * 100.0:.2f}%"
+            for n in names
+        )
+        roll = " / ".join(
+            f"{self.mesh_losses_detail[n].roll_loss * 100.0:.3f}%" for n in names
         )
         crs = " / ".join(
-            f"{self.mesh_losses[n].contact_ratio:.2f}"
-            if not self.mesh_losses[n].used_fallback
+            f"{self.mesh_losses_detail[n].contact_ratio:.2f}"
+            if not self.mesh_losses_detail[n].used_fallback
             else "N/A*"
             for n in names
         )
         suffix = (
             " (*fallback Hv=1.0 used for degenerate mesh)"
-            if any(self.mesh_losses[n].used_fallback for n in names)
+            if any(self.mesh_losses_detail[n].used_fallback for n in names)
             else ""
         )
         return (
-            f"Mesh Efficiency ({' / '.join(names)}) = {effs} "
-            f"(Contact Ratio = {crs}){suffix}"
+            f"Mesh Efficiency ({' / '.join(names)}) : Dynamic = {dyn}, "
+            f"Static Breakaway = {stat} "
+            f"(Rolling Loss = {roll}; Contact Ratio = {crs}){suffix}"
         )
-
     def _bearing_summary_text(self) -> str:
         lb = self.loss_breakdown
         if self.is_wolfrom:
@@ -1132,8 +1429,375 @@ class PGS:
             f"[k={lb.k_output_carrier:.2f}, db={lb.output_carrier_dia:.2f} mm])"
         )
 
+    # --------------------------------------------- markdown report tables
+    @staticmethod
+    def _md_table(
+        header: list[str],
+        rows: list[list[str]],
+        aligns: list[str] | None = None,
+    ) -> list[str]:
+        """Render a GFM pipe table (``| a | b |`` + separator row) as lines."""
+        def _sep(align: str) -> str:
+            if align == "r":
+                return "---:"
+            if align == "c":
+                return ":---:"
+            return "---"
+
+        align_list = aligns or ["l"] * len(header)
+        out = ["| " + " | ".join(header) + " |\n"]
+        out.append("| " + " | ".join(_sep(a) for a in align_list) + " |\n")
+        for row in rows:
+            out.append("| " + " | ".join(str(cell) for cell in row) + " |\n")
+        return out
+
+    @staticmethod
+    def _num_pct(value: float | None) -> str:
+        """Efficiency as a bare percentage number (``0.9096`` -> ``90.96``)."""
+        if value is None:
+            return "n/a"
+        return f"{value * 100.0:.2f}"
+
+    @staticmethod
+    def _config_label(res: EfficiencyResult) -> str:
+        """One-word risk label of a lockup result (used inside markdown tables)."""
+        if res.singular:
+            return "Singular"
+        if not res.backdrivable:
+            return "Self-Locking"
+        return res.backdrive_tier or "N/A"
+
+    def lockup_comparison_rows(self) -> list[dict[str, str]]:
+        """Comparison rows of every lockup config (dynamic vs. static breakaway)."""
+        if self.is_wolfrom:
+            configs = [
+                ("Type-3K (Carrier Free, Ring2 Output)", self.g22, "type_3k"),
+                ("Ring2 Fixed, Carrier Output", self.g1, "ring2_fixed"),
+                ("Carrier Fixed, Ring2 Output", self.g2, "carrier_fixed"),
+            ]
+        else:
+            configs = [
+                ("Carrier Fixed, Ring1 Output", self.g4, "carrier_fixed"),
+                ("Ring1 Fixed, Carrier Output", self.g3, "ring1_fixed"),
+            ]
+        rows: list[dict[str, str]] = []
+        for label, ratio, key in configs:
+            dyn = self.eff.get(key)
+            stat = self.eff_static.get(key)
+            if dyn is None or stat is None:
+                continue
+            if dyn.singular or ratio is None or not np.isfinite(float(ratio)):
+                ratio_str = "inf (Singular)"
+            else:
+                ratio_str = f"{float(ratio):.4f}"
+            if dyn.mu_lock is not None and np.isfinite(dyn.mu_lock):
+                if stat.mu_lock is not None and np.isfinite(stat.mu_lock):
+                    mu_str = f"{dyn.mu_lock:.4f} / {stat.mu_lock:.4f}"
+                else:
+                    mu_str = f"{dyn.mu_lock:.4f} / None"
+            else:
+                mu_str = "None"
+            rows.append(
+                {
+                    "lockup": label,
+                    "ratio": ratio_str,
+                    "fwd_dyn": self._num_pct(dyn.forward_eff),
+                    "rev_dyn": self._num_pct(dyn.reverse_eff),
+                    "fwd_stat": self._num_pct(stat.forward_eff),
+                    "rev_stat": self._num_pct(stat.reverse_eff),
+                    "verdict": (
+                        f"{self._config_label(dyn)} / {self._config_label(stat)}"
+                    ),
+                    "mu_lock": mu_str,
+                    "detail_dyn": (
+                        f"forward {self._fmt_pct(dyn.forward_eff)}, "
+                        f"reverse {self._fmt_pct(dyn.reverse_eff, clamp_zero=True)}"
+                    ),
+                    "detail_stat": (
+                        f"forward {self._fmt_pct(stat.forward_eff)}, "
+                        f"reverse {self._fmt_pct(stat.reverse_eff, clamp_zero=True)}"
+                    ),
+                    "risk": classify_breakaway_risk(dyn, stat)[1],
+                }
+            )
+        return rows
+
+    def lockup_comparison_markdown_lines(self) -> list[str]:
+        """Compose the lockup-by-lockup efficiency / backdrivability table block.
+
+        Headline: 'Lockup 구성별 효율 및 역구동성 비교 (동적 운전 vs. 정지 이탈)'
+        — every lockup config is compared between the running (mu_d, churning
+        included) and the standstill breakaway (mu_s, churning = 0) regime.
+        """
+        rows = self.lockup_comparison_rows()
+        lines: list[str] = [
+            "### Lockup 구성별 효율 및 역구동성 비교 (동적 운전 vs. 정지 이탈)\n",
+            (
+                "* Lockup Configuration Comparison - Efficiency & Backdrivability "
+                "(dynamic running vs. static breakaway)\n"
+            ),
+            (
+                f"* Comparison Basis : dynamic mu_d = {self.friction_coeff:g} at "
+                f"ns1 = {self.ns1:g} [rpm]; static breakaway mu_s = "
+                f"{self.static_friction_coeff:g} at ns1 = 0 [rpm]; tooth rolling "
+                f"mu_r = {self.rolling_friction_coeff:g} applied to both regimes\n"
+            ),
+            (
+                "* Verdict codes : Good (eta_R >= 20%), Marginal "
+                f"({BACKDRIVE_MARGINAL_THRESHOLD * 100.0:.0f}% > eta_R > 0), "
+                "Self-Locking (eta_R <= 0), Singular (l2 = 1)\n"
+            ),
+            "\n",
+        ]
+        lines.extend(
+            self._md_table(
+                [
+                    "Lockup Configuration",
+                    "Ratio",
+                    "eta_F dyn [%]",
+                    "eta_R dyn [%]",
+                    "eta_F stat [%]",
+                    "eta_R stat [%]",
+                    "Verdict (dyn / stat)",
+                    "mu_lock (dyn / stat)",
+                ],
+                [
+                    [
+                        r["lockup"],
+                        r["ratio"],
+                        r["fwd_dyn"],
+                        r["rev_dyn"],
+                        r["fwd_stat"],
+                        r["rev_stat"],
+                        r["verdict"],
+                        r["mu_lock"],
+                    ]
+                    for r in rows
+                ],
+                ["l", "r", "r", "r", "r", "r", "l", "r"],
+            )
+        )
+        lines.append("\n")
+        for r in rows:
+            lines.append(f"* {r['lockup']} :\n")
+            lines.append(f"  * Dynamic (mu_d, ns1 = {self.ns1:g} rpm) = {r['detail_dyn']}\n")
+            lines.append(f"  * Static breakaway (mu_s, ns1 = 0 rpm) = {r['detail_stat']}\n")
+            lines.append(f"  * Breakaway Risk = {r['risk']}\n")
+        code, desc = self.breakaway_risk()
+        lines.append(f"\n* Breakaway Risk Classification (primary lockup) = {code} : {desc}\n")
+        lines.append(
+            "  * The dynamic verdict uses mu_d with the seal + churning drag, while "
+            "the static breakaway verdict uses mu_s at standstill, where the "
+            "churning loss is exactly zero.\n"
+        )
+        lines.append("\n")
+        return lines
+
+    def mesh_loss_rows(self) -> list[list[str]]:
+        """Per-mesh sliding/rolling decomposition rows (for the markdown table)."""
+        rows: list[list[str]] = []
+        for name, info in self.mesh_losses_detail.items():
+            rows.append(
+                [
+                    name,
+                    "N/A*" if info.used_fallback else f"{info.contact_ratio:.3f}",
+                    f"{info.loss_factor_hv:.4f}",
+                    f"{info.geom_factor_k:.4f}",
+                    f"{info.rolling_factor_k:.4f}",
+                    f"{info.slide_loss_dyn * 100.0:.2f}% / {info.slide_loss_stat * 100.0:.2f}%",
+                    f"{info.roll_loss * 100.0:.3f}%",
+                    f"{info.efficiency_dyn * 100.0:.2f}% / {info.efficiency_stat * 100.0:.2f}%",
+                ]
+            )
+        return rows
+
+    def bearing_loss_rows(self) -> list[list[str]]:
+        """Four bearing groups (input / planet pin / carrier / output) loss rows."""
+        lb = self.loss_breakdown
+        if self.is_wolfrom:
+            pin_k = (
+                f"{lb.pin_dia / self.dp1:.3f} / {lb.pin_dia / self.dp2:.3f}"
+                if (self.dp1 > 0.0 and self.dp2 > 0.0)
+                else "0.000"
+            )
+            pin_loss = (
+                f"{lb.bearing_mesh1 * 100.0:.2f}% / "
+                f"{lb.bearing_mesh2 * 100.0:.2f}% / "
+                f"{lb.bearing_mesh3 * 100.0:.2f}%"
+            )
+        else:
+            pin_k = f"{lb.pin_dia / self.dp1:.3f}" if self.dp1 > 0.0 else "0.000"
+            pin_loss = (
+                f"{lb.bearing_mesh1 * 100.0:.2f}% / "
+                f"{lb.bearing_mesh2 * 100.0:.2f}%"
+            )
+        rows: list[list[str]] = [
+            [
+                "Input Shaft (mu_b_in)",
+                f"{self.bearing_coeff_input:g}",
+                f"{lb.input_dia:.2f}",
+                f"{lb.k_input:.3f}",
+                f"{lb.bearing_input * 100.0:.2f}%",
+                "All lockups (external support)",
+            ],
+            [
+                "Planet Pin M1/M2/M3 (mu_b_p)"
+                if self.is_wolfrom
+                else "Planet Pin M1/M2 (mu_b_p)",
+                f"{self.bearing_coeff_planet:g}",
+                f"{lb.pin_dia:.2f}",
+                pin_k,
+                pin_loss,
+                "Inside the carrier power loop",
+            ],
+        ]
+        if self.is_wolfrom:
+            rows.append(
+                [
+                    "Carrier Support (mu_b_c)",
+                    f"{self.bearing_coeff_carrier:g}",
+                    f"{lb.carrier_dia:.2f}",
+                    f"{lb.k_carrier:.3f}",
+                    f"{lb.bearing_carrier * 100.0:.2f}%",
+                    "Type-3K free carrier only",
+                ]
+            )
+        ring_label = "Ring2" if self.is_wolfrom else "Ring1"
+        rows.append(
+            [
+                f"Output - {ring_label} Out (mu_b_out)",
+                f"{self.bearing_coeff_output:g}",
+                f"{lb.output_ring_dia:.2f}",
+                f"{lb.k_output_ring:.3f}",
+                f"{lb.bearing_output_ring * 100.0:.2f}%",
+                f"{ring_label} output lockups",
+            ]
+        )
+        rows.append(
+            [
+                "Output - Carrier Out (mu_b_out)",
+                f"{self.bearing_coeff_output:g}",
+                f"{lb.output_carrier_dia:.2f}",
+                f"{lb.k_output_carrier:.3f}",
+                f"{lb.bearing_output_carrier * 100.0:.2f}%",
+                "Carrier output lockups (once)",
+            ]
+        )
+        return rows
+
+    def loss_breakdown_markdown_lines(self) -> list[str]:
+        """Compose the detailed loss decomposition block.
+
+        Headline: '손실 상세 분해 (치면 미끄럼·구름 · 4그룹 베어링 · 기생 손실)'
+        — tooth sliding (dynamic/static) + rolling, the four bearing groups and
+        the load-independent parasitic losses.
+        """
+        lb = self.loss_breakdown
+        lines: list[str] = [
+            "### 손실 상세 분해 (치면 미끄럼·구름 · 4그룹 베어링 · 기생 손실)\n",
+            (
+                "* Loss Breakdown - tooth sliding & rolling, 4 bearing groups, "
+                "parasitic losses (Involute mesh, carrier-fixed frame)\n"
+            ),
+            "\n",
+            (
+                "**1) Tooth mesh loss decomposition - sliding (dynamic/static) + "
+                f"rolling (mu_d = {self.friction_coeff:g}, mu_s = "
+                f"{self.static_friction_coeff:g}, mu_r = "
+                f"{self.rolling_friction_coeff:g})**\n"
+            ),
+            "\n",
+        ]
+        lines.extend(
+            self._md_table(
+                [
+                    "Mesh",
+                    "eps_alpha",
+                    "Hv",
+                    "k_slide",
+                    "k_roll",
+                    "Sliding Loss (dyn/stat)",
+                    "Rolling Loss",
+                    "Mesh Efficiency (dyn/stat)",
+                ],
+                self.mesh_loss_rows(),
+                ["l", "r", "r", "r", "r", "r", "r", "r"],
+            )
+        )
+        lines.append(
+            "\n* Single-mesh model : eta_mesh = max(0, 1 - mu_slide * k_slide "
+            "- mu_r * k_roll), with the piecewise load sharing w(s) = 1/N(s) "
+            "applied to both integrals.\n"
+        )
+        if any(i.used_fallback for i in self.mesh_losses_detail.values()):
+            lines.append(
+                "* Degenerate geometry detected in some mesh: the fallback "
+                "Hv = 1.0 and k_roll = tan(alpha0) were applied (marked N/A*).\n"
+            )
+        lines.append("\n")
+        lines.append(
+            "**2) Four bearing groups (effective diameter db and leverage k; "
+            "identical for dynamic and static breakaway)**\n"
+        )
+        lines.append("\n")
+        lines.extend(
+            self._md_table(
+                [
+                    "Bearing Group",
+                    "mu_b",
+                    "db [mm]",
+                    "Leverage k",
+                    "Loss Fraction",
+                    "Applied Condition",
+                ],
+                self.bearing_loss_rows(),
+                ["l", "r", "r", "r", "r", "l"],
+            )
+        )
+        lines.append(
+            "\n* Bearing model : psi = (mu_b / cos(alpha0)) * k with "
+            "k = db / d_ref; planet-pin losses are subtracted from every mesh "
+            "inside the carrier loop, the other three groups act on the shaft.\n"
+        )
+        lines.append("\n")
+        lines.append("**3) Parasitic losses (load-independent)**\n")
+        lines.append("\n")
+        lines.extend(
+            self._md_table(
+                [
+                    "Parasitic Term",
+                    "Dynamic (ns1)",
+                    "Static Breakaway (ns1=0)",
+                    "Model",
+                ],
+                [
+                    [
+                        "Seal loss (zeta_s)",
+                        f"{lb.seal_loss * 100.0:.2f}%",
+                        f"{lb.seal_loss * 100.0:.2f}%",
+                        "constant fraction",
+                    ],
+                    [
+                        "Churning loss (kc)",
+                        f"{lb.churning_loss * 100.0:.2f}%",
+                        "0.00%",
+                        f"kc * (|ns1| / {CHURNING_REF_SPEED_RPM:g} rpm)^2",
+                    ],
+                    [
+                        "Sun1 pitch velocity (vt_s1)",
+                        f"{lb.sun_pitch_vel:.2f} m/s",
+                        "0.00 m/s",
+                        "pi * ds1 * ns1 / 60000",
+                    ],
+                ],
+                ["l", "r", "r", "l"],
+            )
+        )
+        lines.append("\n")
+        return lines
+
     def efficiency_markdown_lines(self) -> list[str]:
-        """Compose Markdown lines for the '### Efficiency & Backdrivability' block."""
+        """Compose the '### Efficiency & Backdrivability' block (dynamic + static)."""
         lb = self.loss_breakdown
         if self.is_wolfrom:
             mu_b_str = (
@@ -1151,29 +1815,37 @@ class PGS:
                 f"{self.bearing_coeff_output:g}"
             )
         lines: list[str] = [
-            "### Efficiency & Backdrivability (Involute Mesh + Bearing + Seal + Churning)\n",
+            "### Efficiency & Backdrivability (Involute Sliding [Dynamic/Static] + Rolling + Bearing + Seal + Churning)\n",
             (
-                f"* Loss Inputs : mu = {self.friction_coeff:g}, "
+                f"* Loss Inputs : mu (dynamic) = {self.friction_coeff:g}, "
+                f"mu_s (static breakaway) = {self.static_friction_coeff:g}, "
+                f"mu_r (rolling) = {self.rolling_friction_coeff:g}, "
                 f"{mu_b_str}, "
                 f"zeta_s = {self.seal_loss:g}, "
                 f"kc = {self.churning_coeff:g} (@{CHURNING_REF_SPEED_RPM:g} rpm), "
-                f"ns1 = {self.ns1:g} [rpm]\n"
+                f"ns1 (rated input speed) = {self.ns1:g} [rpm], "
+                f"T_in (rated input torque) = {self.rated_input_torque:g} [Nm]\n"
             ),
             f"* {self._mesh_summary_text()}\n",
             f"* {self._bearing_summary_text()}\n",
             (
                 f"* Parasitic Losses : Seal = {lb.seal_loss * 100.0:.2f} [%], "
                 f"Churning = {lb.churning_loss * 100.0:.2f} [%] "
-                f"(at ns1 = {self.ns1:g} [rpm], vt_s1 = {lb.sun_pitch_vel:.2f} [m/s])\n"
+                f"(at ns1 = {self.ns1:g} [rpm], vt_s1 = {lb.sun_pitch_vel:.2f} [m/s]; "
+                f"static breakaway ns1 = 0 -> Churning = 0.00 [%])\n"
             ),
         ]
         if self.is_wolfrom:
             configs = [
-                ("Type-3K : Carrier Free, Ring2 Output", self.eff["type_3k"]),
-                ("Ring2 Fixed, Carrier Output", self.eff["ring2_fixed"]),
-                ("Carrier Fixed, Ring2 Output", self.eff["carrier_fixed"]),
+                ("Type-3K : Carrier Free, Ring2 Output", self.eff["type_3k"],
+                 self.eff_static["type_3k"]),
+                ("Ring2 Fixed, Carrier Output", self.eff["ring2_fixed"],
+                 self.eff_static["ring2_fixed"]),
+                ("Carrier Fixed, Ring2 Output", self.eff["carrier_fixed"],
+                 self.eff_static["carrier_fixed"]),
             ]
-            for label, res in configs:
+            for label, res, sres in configs:
+                _, risk_desc = classify_breakaway_risk(res, sres)
                 lines.append(f"* {label} :\n")
                 if res.forward_load_eff is not None:
                     lines.append(
@@ -1203,12 +1875,30 @@ class PGS:
                 lines.append(
                     f"  * Backdrivable (Conclusion) = {res.conclusion}\n"
                 )
+                lines.append(
+                    f"  * Static Breakaway Forward Efficiency (ns1=0, mu_s, mu_r) = "
+                    f"{self._fmt_pct(sres.forward_eff)}\n"
+                )
+                lines.append(
+                    f"  * Static Breakaway Reverse Efficiency (ns1=0, mu_s, mu_r) = "
+                    f"{self._fmt_pct(sres.reverse_eff, clamp_zero=True)}\n"
+                )
+                lines.append(
+                    f"  * Static Breakaway Assessment (3-Tier) = {sres.backdrive_detail}\n"
+                )
+                lines.append(
+                    f"  * Static Breakaway Backdrivable = {sres.conclusion} "
+                    f"({risk_desc})\n"
+                )
         else:
             configs = [
-                ("Carrier Fixed, Ring1 Output", self.eff["carrier_fixed"]),
-                ("Ring1 Fixed, Carrier Output", self.eff["ring1_fixed"]),
+                ("Carrier Fixed, Ring1 Output", self.eff["carrier_fixed"],
+                 self.eff_static["carrier_fixed"]),
+                ("Ring1 Fixed, Carrier Output", self.eff["ring1_fixed"],
+                 self.eff_static["ring1_fixed"]),
             ]
-            for label, res in configs:
+            for label, res, sres in configs:
+                _, risk_desc = classify_breakaway_risk(res, sres)
                 lines.append(f"* {label} :\n")
                 if res.stages_forward is not None and res.stages_reverse is not None:
                     sf = res.stages_forward
@@ -1239,8 +1929,37 @@ class PGS:
                 lines.append(
                     f"  * Backdrivable (Conclusion) = {res.conclusion}\n"
                 )
+                if sres.stages_forward is not None and sres.stages_reverse is not None:
+                    ssf = sres.stages_forward
+                    ssr = sres.stages_reverse
+                    lines.append(
+                        f"  * Static Breakaway Forward Efficiency (ns1=0, mu_s, mu_r) = "
+                        f"{ssf[0] * 100.0:.2f} [%] (1-stage), "
+                        f"{ssf[1] * 100.0:.2f} [%] (2-stages), "
+                        f"{ssf[2] * 100.0:.2f} [%] (3-stages)\n"
+                    )
+                    if ssr[0] <= 0.0:
+                        lines.append(
+                            "  * Static Breakaway Reverse Efficiency (ns1=0, mu_s, mu_r) = "
+                            "0.00 [%] (Self-Locking)\n"
+                        )
+                    else:
+                        lines.append(
+                            f"  * Static Breakaway Reverse Efficiency (ns1=0, mu_s, mu_r) = "
+                            f"{max(0.0, ssr[0]) * 100.0:.2f} [%] (1-stage), "
+                            f"{max(0.0, ssr[1]) * 100.0:.2f} [%] (2-stages), "
+                            f"{max(0.0, ssr[2]) * 100.0:.2f} [%] (3-stages)\n"
+                        )
+                lines.append(
+                    f"  * Static Breakaway Assessment (3-Tier) = {sres.backdrive_detail}\n"
+                )
+                lines.append(
+                    f"  * Static Breakaway Backdrivable = {sres.conclusion} "
+                    f"({risk_desc})\n"
+                )
         lines.append("\n")
         return lines
+
 
     def _print_efficiency(self) -> None:
         """Print the efficiency & backdrivability block to stdout."""
