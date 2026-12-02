@@ -176,7 +176,7 @@ uv run PRE-OPT_3K-WOLFROM.py  # 조합 사전 탐색 (§5; Windows: PRE-OPT_3K-W
 9. `_save_and_show_run_result("result/")` — `result/`에 `README.md`, 요약 도면 2종, 민감도 PNG/CSV 7쌍을 저장하고 Result 패널에 Markdown으로 렌더링
 10. `plot_pgs()` — 선택한 Plot option에 따라 비차단 방식으로 인터랙티브 프리뷰 표시. 운동학적 이끝 간섭에서 `Fail`이 검출되면 최악 위상 확대 검사 창을 자동으로 함께 띄워 간섭 지점을 빨간 점으로 강조 표시
 
-**Animation** 버튼(**Run** 바로 오른쪽)을 누르면 새로운 팝업 창(`animation.py`)이 열리며, 계산된 정확한 속도비에 따라 기어박스 요소 전체(`Gs1`, `Gp1`, `Gr1`, `Carrier`, 3K-Wolfrom의 `Gp2`·`Gr2`)가 실시간으로 애니메이션된다. 구속 모드 전환, 스테이지 필터(`Total` / `Stage1` / `Stage2`), 재생/일시정지(`Space`), 초기화(`R`), `±5°` 스텝(`←`/`→`), 방향·속도 조절, 피치원·캐리어/마커 토글, 줌/팬 툴바 및 실시간 속도비·RPM·회전각 테이블을 제공한다.
+**Animation** 버튼(**Run** 바로 오른쪽)을 누르면 새로운 팝업 창(`animation.py`)이 열리며, 계산된 정확한 속도비에 따라 기어박스 요소 전체(`Gs1`, `Gp1`, `Gr1`, `Carrier`, 3K-Wolfrom의 `Gp2`·`Gr2`)가 실시간으로 애니메이션된다. 구속 모드 전환, 스테이지 필터(`Total` / `Stage1` / `Stage2`), 치형 전환(`Involute` / `Cycloid` / `All`), 재생/일시정지(`Space`), 초기화(`R`), `±5°` 스텝(`←`/`→`), 방향·속도 조절, 피치원·캐리어/마커 토글, 줌/팬 툴바 및 실시간 속도비·RPM·회전각 테이블을 제공한다.
 
 **Tip Check** 버튼을 누르면 계산을 실행하고, 간섭 통과(`OK`) 여부와 관계없이 현재 선택된 모든 프로파일(`Involute`, `Cycloid`, 또는 `All`)의 **최악 위상 확대 이끝 간섭 검사 창**을 즉시 열어 각 물림쌍의 밀착·틈새 상태를 시각적으로 확인할 수 있다. **Save** 시에는 통과 여부와 관계없이 `TipCheck_Involute.png` / `TipCheck_Cycloid.png`도 함께 저장된다.
 

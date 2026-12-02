@@ -828,7 +828,7 @@ def _plot_gear(key: str, g: dict, *, color, pitch_style, sun_angle: float) -> No
         plt.plot(gear.pitch_circle_x, gear.pitch_circle_y, pitch_style)
 
 
-def _profile_set(cls: type) -> dict[str, GPG | CPG]:
+def _profile_set(cls: type, *, include_gs2: bool = True) -> dict[str, GPG | CPG]:
     """Build, finalize and calculate a throwaway gear set of profile ``cls``."""
     s = {name: cls() for name in GEAR_ORDER}
     _apply_params(s)
@@ -836,7 +836,8 @@ def _profile_set(cls: type) -> dict[str, GPG | CPG]:
     for name in GEAR_ORDER[:3]:
         s[name].calc()
     if P1.is_wolfrom:
-        for name in GEAR_ORDER[3:]:
+        stage2_names = GEAR_ORDER[3:] if include_gs2 else ("Gp2", "Gr2")
+        for name in stage2_names:
             s[name].calc()
     return s
 
@@ -1879,6 +1880,53 @@ def button_run_callback() -> None:
         _set_action_buttons_state("normal")
 
 
+def _animation_profile_sets() -> tuple[list[tuple[str, dict[str, GPG | CPG]]], str]:
+    """Return available ``(profile_name, gear_set)`` pairs for animation and initial choice."""
+    sel = entries["TeethType"].get()
+    if sel == TOOTH_ALL_LABEL:
+        initial_profile = animation.PROFILE_ALL_OPTION
+    elif sel == "Cycloid Teeth":
+        initial_profile = "Cycloid"
+    else:
+        initial_profile = "Involute"
+
+    involute: dict[str, GPG | CPG] | None = None
+    cycloid: dict[str, GPG | CPG] | None = None
+
+    if isinstance(gears.get("Gs1"), GPG):
+        involute = gears
+    elif isinstance(gears_second, dict) and isinstance(gears_second.get("Gs1"), GPG):
+        involute = gears_second
+    else:
+        try:
+            involute = _profile_set(GPG, include_gs2=False)
+        except Exception as exc:
+            print(
+                "WARN: involute animation profile generation failed ("
+                + type(exc).__name__ + ": " + str(exc) + ")."
+            )
+
+    if isinstance(gears.get("Gs1"), CPG):
+        cycloid = gears
+    elif isinstance(gears_second, dict) and isinstance(gears_second.get("Gs1"), CPG):
+        cycloid = gears_second
+    else:
+        try:
+            cycloid = _profile_set(CPG, include_gs2=False)
+        except Exception as exc:
+            print(
+                "WARN: cycloid animation profile generation failed ("
+                + type(exc).__name__ + ": " + str(exc) + ")."
+            )
+
+    profile_sets: list[tuple[str, dict[str, GPG | CPG]]] = []
+    if involute is not None:
+        profile_sets.append(("Involute", involute))
+    if cycloid is not None:
+        profile_sets.append(("Cycloid", cycloid))
+    return profile_sets, initial_profile
+
+
 def button_animation_callback() -> None:
     """Open a popup window animating all gearbox elements at calculated ratios."""
     global _animation_window
@@ -1887,6 +1935,7 @@ def button_animation_callback() -> None:
     try:
         read_parameters()
         _calc_gears_only()
+        profile_sets, initial_profile = _animation_profile_sets()
         plot_opt = entries["PlotOption"].get()
         initial_view = (
             plot_opt if plot_opt in ("Total", "Stage1", "Stage2") else None
@@ -1901,8 +1950,9 @@ def button_animation_callback() -> None:
         _animation_window = animation.open_animation_window(
             app,
             P1,
-            _active_profile_sets(),
+            profile_sets,
             initial_view=initial_view,
+            initial_profile=initial_profile,
             on_close=_clear_ref,
         )
     except Exception as exc:

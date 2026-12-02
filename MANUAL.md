@@ -176,7 +176,7 @@ Pressing **Run** executes the calculation quickly, saves `README.md`, its linked
 9. `_save_and_show_run_result("result/")` — Writes `README.md`, the two linked summary PNGs (`Involute_*` / `Cycloid_*`) and the 7 sensitivity PNG/CSV pairs into `result/`, then renders `result/README.md` in the Result panel
 10. `plot_pgs()` — Opens the interactive preview non-blocking for the selected Plot option; if any kinematic tip interference check fails (`Fail`), automatically opens the zoomed worst-phase inspection window with interfering points marked in red
 
-**Animation** (immediately right of **Run**) opens an interactive 2D animation popup (`animation.py`) that animates every gearbox element (`Gs1`, `Gp1`, `Gr1`, `Carrier`, plus `Gp2`/`Gr2` for 3K-Wolfrom) at its exact calculated speed ratio, with lockup-mode switching, stage filtering, playback controls (`Space`, `R`, `←`/`→`), speed slider, overlays, zoom/pan toolbar, and a live ratio/speed/angle table.
+**Animation** (immediately right of **Run**) opens an interactive 2D animation popup (`animation.py`) that animates every gearbox element (`Gs1`, `Gp1`, `Gr1`, `Carrier`, plus `Gp2`/`Gr2` for 3K-Wolfrom) at its exact calculated speed ratio, with lockup-mode switching, stage filtering, tooth-profile switching (`Involute` / `Cycloid` / `All`), playback controls (`Space`, `R`, `←`/`→`), speed slider, overlays, zoom/pan toolbar, and a live ratio/speed/angle table.
 
 **Tip Check** runs the calculation and opens the zoomed worst-phase tip-interference inspection window immediately for all active profiles (`Involute`, `Cycloid`, or both for `All`), even when every check passes (`OK`). **Save** also always exports `TipCheck_Involute.png` and `TipCheck_Cycloid.png` regardless of pass/fail status.
 

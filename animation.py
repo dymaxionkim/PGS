@@ -4,7 +4,8 @@ Animates every gearbox element (Sun1 ``Gs1``, Planet1 ``Gp1``, Ring1 ``Gr1``,
 Carrier, and for 3K-Wolfrom Planet2 ``Gp2`` and Ring2 ``Gr2``) simultaneously
 at their exact calculated kinematic speed ratios in a dedicated Tkinter popup
 window with embedded Matplotlib rendering, blitting, zoom/pan navigation,
-lockup-mode switching, stage filtering, and live speed/angle readouts.
+lockup-mode switching, stage filtering, tooth-profile switching
+(``Involute`` / ``Cycloid`` / ``All``), and live speed/angle readouts.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ VIEW_TO_KEYS: dict[str, tuple[str, ...]] = {
     "Stage1": ("Gs1", "Gp1", "Gr1"),
     "Stage2": ("Gp2", "Gr2"),
 }
+PROFILE_ALL_OPTION = "All"
 
 FRAME_INTERVAL_MS = 20        # ~50 FPS animation tick
 HUD_UPDATE_INTERVAL_S = 0.08  # ~12.5 Hz Tkinter label refresh
@@ -402,6 +404,7 @@ class GearboxAnimationWindow:
         snap: GearboxSnapshot,
         *,
         initial_view: str | None = None,
+        initial_profile: str | None = None,
         on_close: Callable[[], None] | None = None,
     ) -> None:
         self.master = master
@@ -427,19 +430,35 @@ class GearboxAnimationWindow:
         else:
             self.current_view = "Total" if snap.is_wolfrom else "Stage1"
 
+        self._profile_index_by_name: dict[str, int] = {
+            prof.name: idx for idx, prof in enumerate(snap.profiles)
+        }
+        profile_names = tuple(prof.name for prof in snap.profiles)
+        valid_profiles = (
+            profile_names + (PROFILE_ALL_OPTION,)
+            if len(profile_names) > 1
+            else profile_names
+        )
+        if initial_profile in valid_profiles:
+            self.current_profile = initial_profile
+        else:
+            self.current_profile = valid_profiles[0]
+
         self.win = tk.Toplevel(master)
         kind_str = "3K-Wolfrom" if snap.is_wolfrom else "Simple"
         self.win.title(f"PGS — Planetary Gearbox Animation ({kind_str})")
         self.win.configure(background=BG)
-        self.win.minsize(860, 560)
+        self.win.minsize(860, 580)
         if sys.platform.startswith("win"):
             try:
                 self.win.iconbitmap("PGS.ico")
             except tk.TclError:
                 pass
 
-        self._build_ui(valid_views)
+        self._build_ui(valid_views, valid_profiles)
         self._build_plot_artists()
+        self._apply_profile_styles()
+        self._update_profile_reference_artists()
         self._apply_visibility()
         self._refresh_mode_table()
         self._update_artists_geometry()
@@ -459,7 +478,11 @@ class GearboxAnimationWindow:
         self._schedule_next_tick()
 
     # ------------------------------------------------------------ UI layout
-    def _build_ui(self, valid_views: tuple[str, ...]) -> None:
+    def _build_ui(
+        self,
+        valid_views: tuple[str, ...],
+        valid_profiles: tuple[str, ...],
+    ) -> None:
         root = ttk.Frame(self.win, padding=8, style="App.TFrame")
         root.grid(row=0, column=0, sticky="nsew")
         self.win.columnconfigure(0, weight=1)
@@ -532,13 +555,26 @@ class GearboxAnimationWindow:
         self.view_cb.grid(row=1, column=1, sticky="w", pady=3)
         self.view_cb.bind("<<ComboboxSelected>>", self._on_view_changed)
 
-        prof_names = " + ".join(p.name for p in self.snap.profiles)
+        ttk.Label(cfg, text="Profile", style="Card.TLabel").grid(
+            row=2, column=0, sticky="e", padx=(0, 6), pady=3
+        )
+        self.profile_var = tk.StringVar(value=self.current_profile)
+        self.profile_cb = ttk.Combobox(
+            cfg,
+            textvariable=self.profile_var,
+            values=list(valid_profiles),
+            state="readonly",
+            width=16,
+        )
+        self.profile_cb.grid(row=2, column=1, sticky="w", pady=3)
+        self.profile_cb.bind("<<ComboboxSelected>>", self._on_profile_changed)
+
         info_text = (
-            f"Profile: {prof_names}   |   Np = {self.snap.num_planets}"
+            f"Np = {self.snap.num_planets}"
             f"   |   Rc = {self.snap.dc / 2.0:.2f} mm"
         )
         ttk.Label(cfg, text=info_text, style="CardMuted.TLabel").grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(4, 0)
+            row=3, column=0, columnspan=2, sticky="w", pady=(4, 0)
         )
 
         # 2. Playback controls card
@@ -728,6 +764,14 @@ class GearboxAnimationWindow:
         rpm_vis = self.speed_deg_s / 6.0  # 360 deg/s = 60 rpm
         return f"{self.speed_deg_s:.0f}°/s ({rpm_vis:.1f} rpm)"
 
+    def _active_profile_indices(self) -> tuple[int, ...]:
+        if self.current_profile == PROFILE_ALL_OPTION:
+            return tuple(range(len(self.snap.profiles)))
+        return (self._profile_index_by_name[self.current_profile],)
+
+    def _primary_profile(self) -> ProfileSnapshot:
+        return self.snap.profiles[self._active_profile_indices()[0]]
+
     # -------------------------------------------------------- plot artists
     def _build_plot_artists(self) -> None:
         ax = self.ax
@@ -746,20 +790,22 @@ class GearboxAnimationWindow:
         self._animated_artists: list = []
 
         # Per-profile tooth artists: list of dicts per profile
-        # Primary profile: solid lines in element colors; secondary ("All"): dashed translucent
+        # Active primary profile: solid lines; secondary overlay ("All"): dashed translucent
         self._gear_lines: list[dict[str, list]] = []
         self._pitch_lines: dict[str, list] = {}
         self._rim_lines: dict[str, object] = {}
         self._marker_artists: dict[str, list] = {}
 
-        primary = self.snap.profiles[0]
+        primary = self._primary_profile()
 
         # 1. Carrier orbit circle & spider arms (behind gears)
         theta_c = np.linspace(0.0, 2.0 * math.pi, 181)
+        self._unit_circle_cos = np.cos(theta_c)
+        self._unit_circle_sin = np.sin(theta_c)
         rc = self.snap.dc / 2.0
         (self._carrier_orbit_line,) = ax.plot(
-            rc * np.cos(theta_c),
-            rc * np.sin(theta_c),
+            rc * self._unit_circle_cos,
+            rc * self._unit_circle_sin,
             color=ELEMENT_COLORS["Carrier"],
             linestyle="--",
             linewidth=1.0,
@@ -824,8 +870,8 @@ class GearboxAnimationWindow:
             geom = primary.gears[key]
             r_rim = geom.r_outer + 1.5 * geom.module
             (rim,) = ax.plot(
-                r_rim * np.cos(theta_c),
-                r_rim * np.sin(theta_c),
+                r_rim * self._unit_circle_cos,
+                r_rim * self._unit_circle_sin,
                 color=ELEMENT_COLORS[key],
                 linewidth=0.9,
                 alpha=0.35,
@@ -944,14 +990,49 @@ class GearboxAnimationWindow:
             pad=8,
         )
 
+    def _apply_profile_styles(self) -> None:
+        """Style active primary profile solid and secondary overlay (``All``) dashed."""
+        is_all = self.current_profile == PROFILE_ALL_OPTION
+        for prof_idx, prof_lines in enumerate(self._gear_lines):
+            is_overlay = is_all and prof_idx > 0
+            ls = "--" if is_overlay else "-"
+            lw = 0.95 if is_overlay else 1.25
+            alpha = 0.55 if is_overlay else 0.95
+            z_base = 3 if is_overlay else 4
+            for key, lst in prof_lines.items():
+                zorder = z_base + (1 if key in ("Gp2", "Gr2") else 0)
+                for artist in lst:
+                    artist.set_linestyle(ls)
+                    artist.set_linewidth(lw)
+                    artist.set_alpha(alpha)
+                    artist.set_zorder(zorder)
+
+    def _update_profile_reference_artists(self) -> None:
+        """Refresh stationary pitch circles and ring rims for the active primary profile."""
+        primary = self._primary_profile()
+        for key in ("Gs1", "Gr1", "Gr2"):
+            if key in self._pitch_lines and key in primary.gears:
+                geom = primary.gears[key]
+                self._pitch_lines[key][0].set_data(geom.pc_x0, geom.pc_y0)
+        for key, rim in self._rim_lines.items():
+            if key in primary.gears:
+                geom = primary.gears[key]
+                r_rim = geom.r_outer + 1.5 * geom.module
+                rim.set_data(
+                    r_rim * self._unit_circle_cos,
+                    r_rim * self._unit_circle_sin,
+                )
+
     def _apply_visibility(self) -> None:
         visible_keys = set(VIEW_TO_KEYS[self.current_view])
+        active_profiles = set(self._active_profile_indices())
         show_pitch = bool(self.show_pitch_var.get())
         show_markers = bool(self.show_markers_var.get())
 
-        for prof_lines in self._gear_lines:
+        for prof_idx, prof_lines in enumerate(self._gear_lines):
+            prof_vis = prof_idx in active_profiles
             for key, lst in prof_lines.items():
-                vis = key in visible_keys
+                vis = prof_vis and (key in visible_keys)
                 for artist in lst:
                     artist.set_visible(vis)
 
@@ -983,7 +1064,7 @@ class GearboxAnimationWindow:
         th_r2 = angles.get("Gr2", 0.0)
 
         poses = compute_planet_poses(self.snap, th_c, th_p)
-        primary = self.snap.profiles[0]
+        primary = self._primary_profile()
 
         # 1. Carrier spider arms & planet pins
         pin_xs: list[float] = []
@@ -1002,8 +1083,9 @@ class GearboxAnimationWindow:
             for i, (cx, cy, _, _) in enumerate(poses):
                 self._pitch_lines[key][i].set_data(geom.pc_x0 + cx, geom.pc_y0 + cy)
 
-        # 3. Gear teeth outlines (all active profiles)
-        for prof_idx, prof in enumerate(self.snap.profiles):
+        # 3. Gear teeth outlines (active profile(s) only)
+        for prof_idx in self._active_profile_indices():
+            prof = self.snap.profiles[prof_idx]
             lines = self._gear_lines[prof_idx]
 
             # Sun1
@@ -1225,6 +1307,20 @@ class GearboxAnimationWindow:
         self._apply_visibility()
         self._render_frame()
 
+    def _on_profile_changed(self, _event=None) -> None:
+        sel = self.profile_var.get()
+        if sel == PROFILE_ALL_OPTION:
+            if len(self.snap.profiles) <= 1:
+                return
+        elif sel not in self._profile_index_by_name:
+            return
+        self.current_profile = sel
+        self._apply_profile_styles()
+        self._update_profile_reference_artists()
+        self._apply_visibility()
+        self._update_artists_geometry()
+        self._render_frame()
+
     def _on_overlay_toggled(self) -> None:
         self._apply_visibility()
         self._render_frame()
@@ -1275,6 +1371,7 @@ def open_animation_window(
     profile_sets: list[tuple[str, dict]],
     *,
     initial_view: str | None = None,
+    initial_profile: str | None = None,
     on_close: Callable[[], None] | None = None,
 ) -> GearboxAnimationWindow:
     """Create and open a new planetary gearbox animation popup window."""
@@ -1283,5 +1380,6 @@ def open_animation_window(
         master,
         snap,
         initial_view=initial_view,
+        initial_profile=initial_profile,
         on_close=on_close,
     )
