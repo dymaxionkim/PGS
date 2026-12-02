@@ -135,7 +135,10 @@ class SearchParams:
 
 # Shared mutable GUI state.
 app: tk.Tk
-entries: dict[str, tk.Entry] = {}
+entries: dict[str, ttk.Entry] = {}
+entry_vars: dict[str, tk.StringVar] = {}
+auto_zr2_var: tk.BooleanVar
+auto_zr2_check: ttk.Checkbutton
 tree: ttk.Treeview
 status_var: tk.StringVar
 count_var: tk.StringVar
@@ -544,6 +547,127 @@ def _save_excel(rows: list[list], out_dir: str) -> str:
 
 
 # ---------------------------------------------------------------- utilities
+_AUTO_ZR2_DRIVERS: tuple[str, ...] = (
+    "Np_min", "Np_max",
+    "m1_min", "m1_max",
+    "m2_min", "m2_max",
+    "Zs1_min", "Zs1_max",
+    "Zr1_min", "Zr1_max",
+    "Zp2_min", "Zp2_max",
+)
+
+
+def _compute_auto_zr2_range(
+    m1_min: float, m1_max: float,
+    m2_min: float, m2_max: float,
+    np_min: int, np_max: int,
+    zs1_min: int, zs1_max: int,
+    zr1_min: int, zr1_max: int,
+    zp2_min: int, zp2_max: int,
+) -> tuple[int, int]:
+    """Compute the feasible Ring2 tooth-count envelope ``(Zr2_min, Zr2_max)``.
+
+    Derived from the shared carrier diameter ``dc = m1*((Zs1+Zr1)/2 + 4*x)``,
+    the stage-2 internal mesh operating pressure angle band
+    ``[MIN_OPERATING_PRESSURE_ANGLE, MAX_OPERATING_PRESSURE_ANGLE]``,
+    trimming clearance (``Zr2 - Zp2 >= MIN_RIM_FOR_TRIMMING``), and the
+    stage-2 equal-distance divisibility condition (``Zr2 % Np == 0``).
+    """
+    x_min = min(EVAL_SHIFT_CANDIDATES)
+    x_max = max(EVAL_SHIFT_CANDIDATES)
+    dc_norm2_min = (m1_min / m2_max) * (0.5 * (zs1_min + zr1_min) + 4.0 * x_min)
+    dc_norm2_max = (m1_max / m2_min) * (0.5 * (zs1_max + zr1_max) + 4.0 * x_max)
+
+    z_diff_lo = max(MIN_RIM_FOR_TRIMMING,
+                    dc_norm2_min * (_COS_MAX_AW / _COS_A0))
+    z_diff_hi = dc_norm2_max * (_COS_MIN_AW / _COS_A0)
+
+    zr2_lo = max(1, math.ceil(zp2_min + z_diff_lo - 1e-9))
+    zr2_hi = max(1, math.floor(zp2_max + z_diff_hi + 1e-9))
+
+    if zr2_lo <= zr2_hi:
+        p_lo = max(2, np_min)
+        p_hi = min(np_max, zr2_hi)
+        if p_lo <= p_hi and (p_hi - p_lo) <= 1000:
+            firsts: list[int] = []
+            lasts: list[int] = []
+            for p in range(p_lo, p_hi + 1):
+                first = ((zr2_lo + p - 1) // p) * p
+                last = (zr2_hi // p) * p
+                if first <= last:
+                    firsts.append(first)
+                    lasts.append(last)
+            if firsts:
+                zr2_lo = min(firsts)
+                zr2_hi = max(lasts)
+    else:
+        zr2_hi = zr2_lo
+
+    return zr2_lo, zr2_hi
+
+
+def _compute_auto_zr2_from_entries() -> tuple[int, int] | None:
+    """Compute auto ``(Zr2_min, Zr2_max)`` from current entries, or None."""
+    try:
+        def f(key: str) -> float:
+            raw = entry_vars[key].get().strip()
+            if not raw:
+                raise ValueError
+            return float(raw)
+
+        def i(key: str) -> int:
+            val = f(key)
+            if not _is_int(val):
+                raise ValueError
+            return int(val)
+
+        m1_min = f("m1_min"); m1_max = f("m1_max")
+        m2_min = f("m2_min"); m2_max = f("m2_max")
+        np_min = i("Np_min"); np_max = i("Np_max")
+        zs1_min = i("Zs1_min"); zs1_max = i("Zs1_max")
+        zr1_min = i("Zr1_min"); zr1_max = i("Zr1_max")
+        zp2_min = i("Zp2_min"); zp2_max = i("Zp2_max")
+    except (KeyError, ValueError, TypeError):
+        return None
+
+    if (m1_min <= 0 or m2_min <= 0 or np_min < 2
+            or zs1_min <= 0 or zr1_min <= 0 or zp2_min <= 0):
+        return None
+    if (m1_min > m1_max or m2_min > m2_max or np_min > np_max
+            or zs1_min > zs1_max or zr1_min > zr1_max or zp2_min > zp2_max):
+        return None
+
+    return _compute_auto_zr2_range(
+        m1_min, m1_max, m2_min, m2_max,
+        np_min, np_max,
+        zs1_min, zs1_max, zr1_min, zr1_max, zp2_min, zp2_max)
+
+
+def _set_zr2_values(zr2_min: int, zr2_max: int) -> None:
+    """Write ``Zr2_min`` and ``Zr2_max`` regardless of disabled state."""
+    entry_vars["Zr2_min"].set(str(zr2_min))
+    entry_vars["Zr2_max"].set(str(zr2_max))
+
+
+def _update_auto_zr2(*_args) -> None:
+    """Refresh ``Zr2`` entries when Automated Ring2 Teeth is checked."""
+    if not auto_zr2_var.get():
+        return
+    bounds = _compute_auto_zr2_from_entries()
+    if bounds is not None:
+        _set_zr2_values(*bounds)
+
+
+def _on_auto_zr2_toggled() -> None:
+    """Toggle ``Zr2`` entry editability and auto-fill when checked."""
+    auto = auto_zr2_var.get()
+    state = "disabled" if auto else "normal"
+    if auto:
+        _update_auto_zr2()
+    entries["Zr2_min"].configure(state=state)
+    entries["Zr2_max"].configure(state=state)
+
+
 def _parse_params() -> SearchParams:
     """Read and validate every min/max/step entry into a ``SearchParams``."""
     def f(key: str) -> float:
@@ -564,23 +688,39 @@ def _parse_params() -> SearchParams:
     m1_min = f("m1_min"); m1_max = f("m1_max"); m1_step = f("m1_step")
     m2_min = f("m2_min"); m2_max = f("m2_max"); m2_step = f("m2_step")
     np_min = i("Np_min"); np_max = i("Np_max")
-    zr2_min = i("Zr2_min"); zr2_max = i("Zr2_max")
     zp2_min = i("Zp2_min"); zp2_max = i("Zp2_max")
     zr1_min = i("Zr1_min"); zr1_max = i("Zr1_max")
     zs1_min = i("Zs1_min"); zs1_max = i("Zs1_max")
 
     for lo, hi, name in ((m1_min, m1_max, "m1"), (m2_min, m2_max, "m2"),
-                         (np_min, np_max, "Np"), (zr2_min, zr2_max, "Zr2"),
+                         (np_min, np_max, "Np"),
                          (zp2_min, zp2_max, "Zp2"),
                          (zr1_min, zr1_max, "Zr1"),
                          (zs1_min, zs1_max, "Zs1")):
         if lo > hi:
             raise ValueError(name + ": min > max")
+    for val, name in ((m1_min, "m1"), (m2_min, "m2"),
+                      (zp2_min, "Zp2"), (zr1_min, "Zr1"), (zs1_min, "Zs1")):
+        if val <= 0:
+            raise ValueError(name + ": min must be > 0")
     for step, name in ((m1_step, "m1"), (m2_step, "m2")):
         if step <= 0:
             raise ValueError(name + ": step must be > 0")
     if np_min < 2:
         raise ValueError("Np: min must be >= 2")
+
+    if auto_zr2_var.get():
+        zr2_min, zr2_max = _compute_auto_zr2_range(
+            m1_min, m1_max, m2_min, m2_max,
+            np_min, np_max,
+            zs1_min, zs1_max, zr1_min, zr1_max, zp2_min, zp2_max)
+        _set_zr2_values(zr2_min, zr2_max)
+    else:
+        zr2_min = i("Zr2_min"); zr2_max = i("Zr2_max")
+        if zr2_min > zr2_max:
+            raise ValueError("Zr2: min > max")
+        if zr2_min <= 0:
+            raise ValueError("Zr2: min must be > 0")
 
     return SearchParams(
         m1_min=m1_min, m1_max=m1_max, m1_step=m1_step,
@@ -742,7 +882,8 @@ def button_pgs_callback() -> None:
 def init_parameters() -> None:
     """Populate every input widget with its default value."""
     for key, default in SEARCH_DEFAULTS.items():
-        entries[key].insert(0, str(default))
+        entry_vars[key].set(str(default))
+    _on_auto_zr2_toggled()
 
 
 def _configure_style(style: ttk.Style, title_font, section_font) -> None:
@@ -763,11 +904,20 @@ def _configure_style(style: ttk.Style, title_font, section_font) -> None:
     style.configure("TLabelframe.Label", background=BG, foreground=ACCENT,
                     font=section_font)
 
+    style.configure("TCheckbutton", background=BG, foreground=FG)
+    style.map("TCheckbutton",
+              background=[("active", BG)],
+              foreground=[("disabled", MUTED)])
+
     style.configure("TEntry", fieldbackground="white", foreground=FG,
                     bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
                     borderwidth=1, padding=2)
-    style.map("TEntry", bordercolor=[("focus", ACCENT)],
-              lightcolor=[("focus", ACCENT)], darkcolor=[("focus", ACCENT)])
+    style.map("TEntry",
+              bordercolor=[("focus", ACCENT)],
+              lightcolor=[("focus", ACCENT)],
+              darkcolor=[("focus", ACCENT)],
+              fieldbackground=[("disabled", NEUTRAL)],
+              foreground=[("disabled", MUTED)])
 
     style.configure("TButton", background=NEUTRAL, foreground=FG, borderwidth=0,
                     focusthickness=0, padding=(10, 4))
@@ -794,6 +944,7 @@ def _configure_style(style: ttk.Style, title_font, section_font) -> None:
 
 def _build_search_space(parent) -> None:
     """Build the min/max/step grid inside the Search Space panel."""
+    global auto_zr2_var, auto_zr2_check
     lf = ttk.LabelFrame(parent, text="Search Space", padding=PAD)
     lf.grid(sticky="ew", pady=(0, PAD))
     lf.columnconfigure(1, weight=1)
@@ -806,26 +957,43 @@ def _build_search_space(parent) -> None:
         ttk.Label(lf, text=text, style="CardMuted.TLabel").grid(
             row=0, column=col, padx=PADX, pady=PADY, sticky="w")
 
+    auto_zr2_var = tk.BooleanVar(value=True)
+
+    def _make_entry(entry_key: str) -> ttk.Entry:
+        var = tk.StringVar()
+        entry_vars[entry_key] = var
+        if entry_key in _AUTO_ZR2_DRIVERS:
+            var.trace_add("write", _update_auto_zr2)
+        widget = ttk.Entry(lf, width=10, textvariable=var)
+        entries[entry_key] = widget
+        return widget
+
     row = 1
     for key, label_text, has_step, hint in PARAM_ROWS:
         ttk.Label(lf, text=label_text, style="Card.TLabel").grid(
             row=row, column=0, padx=(0, PADX), pady=PADY, sticky="e")
-        entries[key + "_min"] = ttk.Entry(lf, width=10)
-        entries[key + "_min"].grid(row=row, column=1, padx=PADX, pady=PADY,
-                                   sticky="ew")
-        entries[key + "_max"] = ttk.Entry(lf, width=10)
-        entries[key + "_max"].grid(row=row, column=2, padx=PADX, pady=PADY,
-                                   sticky="ew")
+        _make_entry(key + "_min").grid(row=row, column=1, padx=PADX, pady=PADY,
+                                       sticky="ew")
+        _make_entry(key + "_max").grid(row=row, column=2, padx=PADX, pady=PADY,
+                                       sticky="ew")
         if has_step:
-            entries[key + "_step"] = ttk.Entry(lf, width=10)
-            entries[key + "_step"].grid(row=row, column=3, padx=PADX,
-                                        pady=PADY, sticky="ew")
+            _make_entry(key + "_step").grid(row=row, column=3, padx=PADX,
+                                            pady=PADY, sticky="ew")
         else:
             ttk.Label(lf, text="1", style="CardMuted.TLabel").grid(
                 row=row, column=3, padx=PADX, pady=PADY, sticky="w")
         ttk.Label(lf, text=hint, style="CardMuted.TLabel").grid(
             row=row, column=4, padx=PADX, pady=PADY, sticky="w")
         row += 1
+
+    auto_zr2_check = ttk.Checkbutton(
+        lf,
+        text="Automated Ring2 Teeth, Zr2",
+        variable=auto_zr2_var,
+        command=_on_auto_zr2_toggled,
+    )
+    auto_zr2_check.grid(row=row, column=0, columnspan=5,
+                        padx=PADX, pady=(PADY + 2, PADY), sticky="w")
 
 
 def _build_result_panel(parent) -> None:
